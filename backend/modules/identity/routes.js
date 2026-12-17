@@ -1,8 +1,8 @@
 const crypto = require('crypto');
 const express = require('express');
 const rateLimit = require('express-rate-limit');
-const { User } = require('../models');
-const { jwt, auth, validation } = require('../utils');
+const { User } = require('../../models');
+const { jwt, auth, validation } = require('../../utils');
 
 const router = express.Router();
 
