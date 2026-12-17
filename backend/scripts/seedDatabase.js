@@ -83,15 +83,18 @@ async function seed() {
     }
 
     console.log('Connecting to MongoDB...');
+    if (!/^mongodb:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/calmify(?:[-_][\w-]+)?$/.test(mongoUri)) {
+      throw new Error('Seed requires a local calmify database URI');
+    }
     await mongoose.connect(mongoUri);
     console.log('Connected to MongoDB.');
 
-    console.log('Clearing existing users...');
-    await User.deleteMany({});
-    console.log('Users collection cleared.');
-
-    console.log('Seeding new test users...');
+    await User.init();
     for (const { passwordEnv, ...userFields } of seedUsers) {
+      if (await User.exists({ $or: [{ email: userFields.email }, { username: userFields.username }] })) {
+        console.log(`Skipping existing account: ${userFields.email}`);
+        continue;
+      }
       const { password, generated } = resolvePassword(passwordEnv);
       const user = new User({ ...userFields, password });
       await user.save();

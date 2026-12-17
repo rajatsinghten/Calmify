@@ -1,9 +1,31 @@
 const crypto = require('crypto');
 const express = require('express');
+const rateLimit = require('express-rate-limit');
 const { User } = require('../models');
 const { jwt, auth, validation } = require('../utils');
 
 const router = express.Router();
+
+const authLimit = (windowMs, max, options = {}) => rateLimit({
+  windowMs,
+  max,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many requests. Please try again later.' },
+  ...options
+});
+const loginLimit = authLimit(15 * 60_000, Number(process.env.AUTH_RATE_LIMIT_MAX || 30), {
+  skipSuccessfulRequests: true,
+  requestWasSuccessful: (_req, res) => res.statusCode !== 401
+});
+const accountLoginLimit = authLimit(15 * 60_000, 5, {
+  keyGenerator: req => crypto.createHash('sha256').update(req.body.email).digest('hex'),
+  skipSuccessfulRequests: true,
+  requestWasSuccessful: (_req, res) => res.statusCode !== 401
+});
+const registerLimit = authLimit(60 * 60_000, 10);
+const anonymousLimit = authLimit(60 * 60_000, 20);
+const refreshLimit = authLimit(15 * 60_000, 60);
 
 const devErrorDetails = (error) => (
   process.env.NODE_ENV === 'development' ? error.message : undefined
@@ -18,6 +40,7 @@ const ALLOWED_PREFERENCE_FIELDS = ['crisisAlerts', 'emailNotifications', 'anonym
 
 // Register new patient user
 router.post('/register',
+  registerLimit,
   validation.validate(validation.validateRegistration),
   async (req, res) => {
     try {
@@ -28,6 +51,10 @@ router.post('/register',
         return res.status(400).json({
           error: 'Self-registration is only permitted for patient accounts'
         });
+      }
+
+      if (email.endsWith('@anonymous.temp')) {
+        return res.status(400).json({ error: 'Please use a different email address' });
       }
 
       // Check if user already exists
@@ -160,7 +187,9 @@ router.post('/register-admin',
 
 // User login with JWT token return
 router.post('/login',
+  loginLimit,
   validation.validate(validation.validateLogin),
+  accountLoginLimit,
   async (req, res) => {
     try {
       const { email, password } = req.body;
@@ -217,6 +246,7 @@ router.post('/login',
 
 // Anonymous patient login
 router.post('/anonymous',
+  anonymousLimit,
   async (req, res) => {
     try {
       const { sessionId } = req.body || {};
@@ -274,15 +304,11 @@ router.get('/verify',
   auth.authenticateToken,
   async (req, res) => {
     try {
-      const now = new Date();
-      req.user.lastActive = now;
-      await User.updateOne({ _id: req.user._id }, { $set: { lastActive: now } });
-
       res.json({
         valid: true,
         user: req.user.toJSON(),
         role: req.user.role,
-        isAnonymous: !!req.user.anonymousId,
+        isAnonymous: req.user.toJSON().isAnonymous,
         expiresIn: process.env.JWT_ACCESS_EXPIRES_IN || '1h'
       });
     } catch (error) {
@@ -327,6 +353,7 @@ router.post('/logout',
 
 // Refresh token
 router.post('/refresh',
+  refreshLimit,
   async (req, res) => {
     try {
       const { refreshToken } = req.body || {};
@@ -394,14 +421,6 @@ router.post('/refresh',
         storedBuffer.length !== incomingBuffer.length ||
         !crypto.timingSafeEqual(storedBuffer, incomingBuffer)
       ) {
-        // Possible token reuse: revoke active session tokens
-        await User.updateOne(
-          { _id: user._id },
-          {
-            $set: { refreshTokenHash: null },
-            $inc: { tokenVersion: 1 }
-          }
-        );
         return res.status(401).json({
           error: 'Invalid refresh token'
         });
@@ -412,20 +431,23 @@ router.post('/refresh',
       const newRefreshToken = jwt.generateRefreshToken(user);
       const newRefreshHash = hashRefreshToken(newRefreshToken);
 
-      await User.updateOne(
-        { _id: user._id },
+      const rotation = await User.updateOne(
+        { _id: user._id, tokenVersion: user.tokenVersion, refreshTokenHash: incomingHash },
         { $set: { refreshTokenHash: newRefreshHash } }
       );
+      if (!rotation.modifiedCount) {
+        return res.status(401).json({ error: 'Invalid refresh token' });
+      }
 
       res.json({
         token: newAccessToken,
         refreshToken: newRefreshToken,
-        expiresIn: 3600 // 1 hour in seconds
+        expiresIn: jwt.accessTokenLifetime(newAccessToken)
       });
     } catch (error) {
       console.error('Token refresh error:', error);
-      res.status(401).json({
-        error: 'Token refresh failed',
+      res.status(503).json({
+        error: 'Token refresh temporarily unavailable',
         details: devErrorDetails(error)
       });
     }

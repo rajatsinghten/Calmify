@@ -55,7 +55,7 @@ const authenticateToken = async (req, res, next) => {
       });
     } else if (error.name === 'TokenExpiredError') {
       return res.status(401).json({
-        error: 'Token expired'
+        error: 'Token expired', code: 'ACCESS_TOKEN_EXPIRED'
       });
     }
 

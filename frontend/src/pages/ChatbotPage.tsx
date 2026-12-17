@@ -88,10 +88,8 @@ export default function ChatbotPage() {
       setLoadingHistory(true);
       const response = await apiService.getChatHistory(20);
       
-      console.log('Chat history response:', response); // Debug log
       
       if (response.success && response.data) {
-        console.log('Loaded past sessions:', response.data); // Debug log
         setPastSessions(response.data);
       } else {
         console.warn('No chat history data received:', response);
@@ -110,10 +108,8 @@ export default function ChatbotPage() {
       setLoadingActiveChat(true);
       const response = await apiService.getActiveChat();
       
-      console.log('Active chat response:', response); // Debug log
       
       if (response.success && response.data) {
-        console.log('Found active chat:', response.data); // Debug log
         setActiveChat(response.data);
         setConversationId(response.data._id);
         
@@ -187,7 +183,6 @@ export default function ChatbotPage() {
         // Check for crisis detection
         if (response.data.crisisDetected) {
           setCrisisDetected(true);
-          console.log('🚨 Crisis detected in chat:', response.data.crisisInfo);
         }
 
         const botMessage: Message = {
@@ -271,7 +266,6 @@ export default function ChatbotPage() {
       console.log('Closing session:', activeChat._id); // Debug log
       
       const response = await apiService.closeChat(activeChat._id);
-      console.log('Close session response:', response); // Debug log
       
       if (response.success) {
         // Reload chat history to include the now-closed chat
@@ -485,7 +479,7 @@ export default function ChatbotPage() {
 
           {/* Header */}
           <ChatHeader
-            title="Dr. Sarah - AI Psychology Expert"
+            title="Calmify AI assistant"
             subtitle={loadingActiveChat 
               ? "Loading conversation..." 
               : crisisDetected 
@@ -541,9 +535,9 @@ export default function ChatbotPage() {
               <div className="flex items-start gap-2">
                 <MessageCircle className="h-5 w-5 text-orange-600 mt-0.5" />
                 <div>
-                  <p className="text-sm font-semibold text-orange-800">🚨 Crisis Support Team Notified</p>
+                  <p className="text-sm font-semibold text-orange-800">Crisis support available</p>
                   <p className="text-sm text-orange-700 mt-1">
-                    Your message has been automatically escalated to our crisis support team. A counselor will reach out to you very soon to provide immediate assistance.
+                    You can request counselor support or use the crisis resources below.
                   </p>
                 </div>
               </div>

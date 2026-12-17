@@ -1,5 +1,6 @@
 const request = require('supertest');
-const { connectTestDb, clearTestDb, closeTestDb } = require('./helpers/testDb');
+const { setupEnv, connectTestDb, clearTestDb, closeTestDb } = require('./helpers/testDb');
+setupEnv();
 const { app } = require('../server');
 const { User } = require('../models');
 const security = require('../utils/security');
@@ -168,7 +169,7 @@ describe('Auth, JWT, Rate-Limiting & Security Fixes', () => {
     expect(refreshed.body.refreshToken).toBeTruthy();
     expect(refreshed.body.refreshToken).not.toBe(refreshToken);
 
-    // Reusing old refresh token fails and revokes session
+    // Reusing old refresh token fails without invalidating the rotated token
     const replay = await request(app)
       .post('/api/auth/refresh')
       .send({ refreshToken });
@@ -194,6 +195,49 @@ describe('Auth, JWT, Rate-Limiting & Security Fixes', () => {
       .post('/api/auth/refresh')
       .send({ refreshToken: login2.body.refreshToken });
     expect(afterLogoutRefresh.status).toBe(401);
+  });
+
+  test('Repeated login failures do not throttle verification or CORS preflight', async () => {
+    const registered = await request(app).post('/api/auth/register').send({
+      username: 'ratecheck', email: 'ratecheck@example.com', password: 'Password1'
+    });
+    expect(registered.status).toBe(201);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const response = await request(app).post('/api/auth/login').send({
+        email: 'ratecheck@example.com', password: 'Incorrect1'
+      });
+      expect(response.status).toBe(401);
+    }
+    const blocked = await request(app).post('/api/auth/login')
+      .set('Origin', 'http://localhost:8080')
+      .send({ email: 'ratecheck@example.com', password: 'Password1' });
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers['retry-after']).toBeDefined();
+    expect(blocked.headers['access-control-allow-origin']).toBe('http://localhost:8080');
+    const verified = await request(app).get('/api/auth/verify')
+      .set('Authorization', `Bearer ${registered.body.token}`);
+    expect(verified.status).toBe(200);
+    expect(verified.body.user.isAnonymous).toBe(false);
+    const preflight = await request(app).options('/api/auth/login')
+      .set('Origin', 'http://localhost:8080')
+      .set('Access-Control-Request-Method', 'POST');
+    expect(preflight.status).toBe(204);
+  });
+
+  test('Parallel refresh requests rotate once and leave the winning session usable', async () => {
+    const anonymous = await request(app).post('/api/auth/anonymous').send({});
+    expect(anonymous.status).toBe(201);
+    const refresh = refreshToken => request(app).post('/api/auth/refresh').send({ refreshToken });
+    const responses = await Promise.all([
+      refresh(anonymous.body.refreshToken),
+      refresh(anonymous.body.refreshToken)
+    ]);
+    expect(responses.map(response => response.status).sort()).toEqual([200, 401]);
+    const winner = responses.find(response => response.status === 200);
+    expect((await refresh(winner.body.refreshToken)).status).toBe(200);
+    const verified = await request(app).get('/api/auth/verify')
+      .set('Authorization', `Bearer ${winner.body.token}`);
+    expect(verified.body.user.isAnonymous).toBe(true);
   });
 
   test('Profile update blocks unsafe avatar URLs and non-patient anonymousMode', async () => {

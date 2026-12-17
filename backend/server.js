@@ -22,7 +22,11 @@ const app = express();
 const server = http.createServer(app);
 
 // Trust first reverse proxy (Render / load balancers) for accurate client IPs
-app.set('trust proxy', 1);
+const proxyHops = Number(process.env.TRUST_PROXY_HOPS ?? (process.env.NODE_ENV === 'production' ? 1 : 0));
+if (!Number.isSafeInteger(proxyHops) || proxyHops < 0) {
+  throw new Error('TRUST_PROXY_HOPS must be a nonnegative integer');
+}
+app.set('trust proxy', proxyHops);
 
 // Define allowed origins
 const allowedOrigins = [
@@ -80,8 +84,8 @@ app.set('io', io);
 app.set('notificationService', notificationService);
 
 // Environment variables
-const PORT = process.env.PORT || 5000;
-const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/calmify-mental-health';
+const PORT = process.env.PORT || 5001;
+const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/calmify';
 
 // Security middleware
 app.use(helmet({
@@ -106,17 +110,6 @@ const limiter = rateLimit({
   }
 });
 
-// Strict rate limiting for authentication endpoints
-const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: parseInt(process.env.AUTH_RATE_LIMIT_MAX || '30', 10),
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: {
-    error: 'Too many authentication attempts, please try again later.'
-  }
-});
-
 // Dedicated rate limiting for AI chat endpoints
 const aiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -128,38 +121,56 @@ const aiLimiter = rateLimit({
   }
 });
 
-// Apply general rate limiting globally
-app.use('/api', limiter);
-app.use('/api/auth', authLimiter);
-app.use('/api/ai', aiLimiter);
-app.use('/api/chatbot', aiLimiter);
-
-// CORS configuration
 app.use(cors({
   origin: corsOriginValidator,
-  credentials: true
+  credentials: true,
+  exposedHeaders: ['Retry-After', 'RateLimit-Limit', 'RateLimit-Remaining', 'RateLimit-Reset']
 }));
+
+let shuttingDown = false;
+const isReady = () => !shuttingDown && mongoose.connection.readyState === 1;
+
+app.get('/api/health', (req, res) => {
+  const ready = isReady();
+  res.status(ready ? 200 : 503).json({
+    status: ready ? 'ok' : 'unavailable',
+    timestamp: new Date(),
+    version: '1.0.0',
+    environment: process.env.NODE_ENV || 'development',
+    database: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected'
+  });
+});
+
+app.use('/api', limiter);
+app.use('/api', (req, res, next) => {
+  if (isReady()) return next();
+  res.set('Retry-After', '5').status(503).json({ error: 'Database temporarily unavailable' });
+});
+app.use('/api/ai', aiLimiter);
+app.use('/api/chatbot', aiLimiter);
 
 // Body parsing & NoSQL injection sanitization middleware
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 app.use(mongoSanitize());
 
-// Database connection with better handling
 const connectDB = async () => {
-  try {
-    if (!process.env.JWT_SECRET) {
-      throw new Error('JWT_SECRET environment variable must be configured');
+  await mongoose.connect(MONGODB_URI, {
+    serverSelectionTimeoutMS: 5000,
+    socketTimeoutMS: 45000
+  });
+};
+
+const connectWithRetry = async () => {
+  for (let delay = 1000; !shuttingDown; delay = Math.min(delay * 2, 15000)) {
+    try {
+      await connectDB();
+      console.log('MongoDB connected');
+      return;
+    } catch (error) {
+      console.error('MongoDB connection failed, retrying:', error.name);
+      await new Promise(resolve => setTimeout(resolve, delay));
     }
-    await mongoose.connect(MONGODB_URI, {
-      serverSelectionTimeoutMS: 5000,
-      socketTimeoutMS: 45000,
-      family: 4
-    });
-    console.log('✅ MongoDB connected successfully');
-  } catch (error) {
-    console.error('❌ MongoDB connection error:', error);
-    process.exit(1);
   }
 };
 
@@ -1139,17 +1150,6 @@ app.get('/health', (req, res) => {
   });
 });
 
-// API health check endpoint (for Render)
-app.get('/api/health', (req, res) => {
-  res.json({
-    status: 'ok',
-    timestamp: new Date(),
-    version: '1.0.0',
-    environment: process.env.NODE_ENV || 'development',
-    database: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected'
-  });
-});
-
 // API routes
 app.use('/api/auth', routes.auth);
 app.use('/api/sessions', routes.sessions);
@@ -1185,41 +1185,40 @@ app.use((error, req, res, next) => {
   });
 });
 
-// Graceful shutdown handling (single unified handler for SIGTERM & SIGINT)
-const gracefulShutdown = async () => {
-  try {
-    await mongoose.connection.close();
-    server.close(() => {
+const gracefulShutdown = () => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const deadline = setTimeout(() => process.exit(1), 10000);
+  deadline.unref();
+  io.close(async () => {
+    try {
+      await mongoose.disconnect();
       process.exit(0);
-    });
-  } catch (error) {
-    console.error('Error during shutdown:', error);
-    process.exit(1);
-  }
+    } catch (error) {
+      console.error('Shutdown failed:', error.name);
+      process.exit(1);
+    }
+  });
 };
 
-process.on('SIGTERM', gracefulShutdown);
-process.on('SIGINT', gracefulShutdown);
-
-// Start server
-const startServer = async () => {
-  try {
-    await connectDB();
-    
-    server.listen(PORT, () => {
-      console.log(`🚀 Server running on port ${PORT}`);
-      console.log(`🌍 Environment: ${process.env.NODE_ENV || 'development'}`);
-      console.log('✅ Server started successfully');
-    });
-  } catch (error) {
-    console.error('❌ Failed to start server:', error);
-    process.exit(1);
-  }
-};
-
-// Only auto-start when executed directly (allows importing app/io in tests)
 if (require.main === module) {
-  startServer();
+  if (!process.env.JWT_SECRET || !process.env.JWT_REFRESH_SECRET ||
+      process.env.JWT_SECRET === process.env.JWT_REFRESH_SECRET) {
+    throw new Error('Configure distinct JWT_SECRET and JWT_REFRESH_SECRET values');
+  }
+  if (process.env.NODE_ENV === 'production' && !process.env.MONGODB_URI) {
+    throw new Error('MONGODB_URI must be configured in production');
+  }
+  process.on('SIGTERM', gracefulShutdown);
+  process.on('SIGINT', gracefulShutdown);
+  server.on('error', error => {
+    console.error('HTTP server failed:', error.code || error.name);
+    process.exit(1);
+  });
+  server.listen(PORT, () => {
+    console.log(`Server listening on port ${PORT}`);
+    void connectWithRetry();
+  });
 }
 
 module.exports = { app, server, io, connectDB };

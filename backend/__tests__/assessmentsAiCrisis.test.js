@@ -1,5 +1,6 @@
 const request = require('supertest');
-const { connectTestDb, clearTestDb, closeTestDb } = require('./helpers/testDb');
+const { setupEnv, connectTestDb, clearTestDb, closeTestDb } = require('./helpers/testDb');
+setupEnv();
 const { app } = require('../server');
 const { User, Session, CrisisAlert, Questionnaire, AIChat } = require('../models');
 const crisisDetection = require('../utils/crisisDetection');

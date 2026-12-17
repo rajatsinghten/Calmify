@@ -11,7 +11,7 @@ const setupEnv = () => {
   process.env.AUTH_RATE_LIMIT_MAX = '1000';
   process.env.API_RATE_LIMIT_MAX = '1000';
   process.env.AI_RATE_LIMIT_MAX = '1000';
-  delete process.env.GROQ_API_KEY;
+  process.env.GROQ_API_KEY = '';
 };
 
 const connectTestDb = async () => {

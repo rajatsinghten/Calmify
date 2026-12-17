@@ -13,12 +13,12 @@ Use these pre-configured accounts to log in and explore the role-based workflows
 
 | Role | Email | Password | Purpose |
 | :--- | :--- | :--- | :--- |
-| **Patient** | `patient@calmify.com` | `password123` | Chat with AI, request peer support/counseling, take health tests |
-| **Peer Volunteer** | `peer@calmify.com` | `password123` | Accept pending support request sessions, chat with peers |
-| **Professional Counselor** | `counselor@calmify.com` | `password123` | Accept clinical sessions, write patient notes & records |
-| **Administrator** | `admin@calmify.com` | `password123` | View system analytics and platform moderation metrics |
+| **Patient** | `patient@calmify.com` | Password from local seed output | Chat with AI, request peer support/counseling, take health tests |
+| **Peer Volunteer** | `peer@calmify.com` | Password from local seed output | Accept pending support request sessions, chat with peers |
+| **Professional Counselor** | `counselor@calmify.com` | Password from local seed output | Accept clinical sessions, write patient notes & records |
+| **Administrator** | `admin@calmify.com` | Password from local seed output | View system analytics and platform moderation metrics |
 
-*Note: Make sure to run the seed script (detailed below) to populate these users in your database.*
+Run the seed script below against a local Calmify database. It creates missing demo accounts and keeps existing accounts and passwords. Set `SEED_DEFAULT_PASSWORD` or the role-specific `SEED_*_PASSWORD` variables before the first seed to choose the passwords.
 
 ---
 
@@ -37,8 +37,8 @@ Use these pre-configured accounts to log in and explore the role-based workflows
    ```bash
    npm install
    ```
-3. Create a `.env` file based on `.env.example` and set your variables (MongoDB URI, JWT Secrets, OpenAI configuration).
-4. Seed the database with the test users:
+3. Copy `.env.example` to `.env`. Set two distinct JWT secrets and point `MONGODB_URI` at your running MongoDB instance. The Groq key is optional for local authentication.
+4. Optionally create demo users in your local database:
    ```bash
    npm run seed
    ```
@@ -46,6 +46,8 @@ Use these pre-configured accounts to log in and explore the role-based workflows
    ```bash
    npm run dev
    ```
+
+`GET /health` checks whether the backend process is listening. `GET /api/health` returns HTTP 503 until MongoDB is connected. The backend retries the initial connection with backoff.
 
 ### 3. Frontend Setup
 1. Navigate to the frontend directory:

@@ -271,8 +271,7 @@ const notifyCounselors = async (alert, io = null) => {
 
     // Store notification metadata
     alert.metadata = alert.metadata || {};
-    alert.metadata.counselorsNotified = availableCounselors.length;
-    alert.metadata.notifiedAt = new Date();
+    alert.metadata.counselorNotificationAttempts = io ? availableCounselors.length : 0;
     if (typeof alert.save === 'function') {
       await alert.save();
     }

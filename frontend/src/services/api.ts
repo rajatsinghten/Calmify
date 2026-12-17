@@ -101,28 +101,94 @@ interface SendMessageRequest {
   attachments?: any[];
 }
 
+export class ApiError extends Error {
+  constructor(message: string, public status: number, public retryAfter: string | null) {
+    super(message);
+  }
+}
+
 class ApiService {
+  private refreshInFlight?: { token: string; request: Promise<string> };
+
   private getAuthHeader(): HeadersInit {
     const token = localStorage.getItem('token');
     return token ? { Authorization: `Bearer ${token}` } : {};
   }
 
   private async handleResponse<T>(response: Response): Promise<T> {
+    const data = await response.json().catch(() => null);
+    if (!response.ok) {
+      throw new ApiError(
+        data?.error || data?.message || `Request failed (${response.status})`,
+        response.status,
+        response.headers.get('Retry-After')
+      );
+    }
+    return data;
+  }
+
+  private async refreshAccessToken(previousAccessToken: string): Promise<string> {
+    const refreshToken = localStorage.getItem('refreshToken');
+    if (!refreshToken) throw new ApiError('Session expired', 401, null);
+    if (this.refreshInFlight?.token === refreshToken) return this.refreshInFlight.request;
+
+    const request = (async () => {
+      const response = await fetch(`${API_BASE_URL}/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken })
+      });
+      const data = await this.handleResponse<{ token: string; refreshToken: string }>(response);
+      if (localStorage.getItem('token') !== previousAccessToken ||
+          localStorage.getItem('refreshToken') !== refreshToken) {
+        throw new Error('Session changed during refresh');
+      }
+      this.lastRotation = { previous: previousAccessToken, current: data.token };
+      localStorage.setItem('token', data.token);
+      localStorage.setItem('refreshToken', data.refreshToken);
+      return data.token;
+    })();
+
+    this.refreshInFlight = { token: refreshToken, request };
     try {
-      const data = await response.json();
-      
-      if (!response.ok) {
-        throw new Error(data.error || data.message || `HTTP error! status: ${response.status}`);
-      }
-      
-      return data;
-    } catch (error) {
-      if (error instanceof TypeError && error.message === 'Failed to fetch') {
-        throw new Error('Network error: Unable to connect to server. Please check if the backend is running and CORS is properly configured.');
-      }
-      throw error;
+      return await request;
+    } finally {
+      if (this.refreshInFlight?.request === request) this.refreshInFlight = undefined;
     }
   }
+
+  private async authenticatedFetch(url: string, options: RequestInit): Promise<Response> {
+    const headers = new Headers(options.headers);
+    const authorization = headers.get('Authorization');
+    const priorRefreshToken = localStorage.getItem('refreshToken');
+    const response = await fetch(url, options);
+    if (response.status !== 401 || !authorization) return response;
+
+    const error = await response.clone().json().catch(() => null);
+    if (error?.code !== 'ACCESS_TOKEN_EXPIRED') return response;
+    const previousToken = authorization.slice('Bearer '.length);
+    const currentToken = localStorage.getItem('token');
+    if (!currentToken) return response;
+
+    // A parallel request may already have finished a refresh. Only reuse it
+    // for the same account and never retry with another account's token.
+    let token: string;
+    if (currentToken !== previousToken) {
+      if (this.lastRotation?.previous !== previousToken || this.lastRotation.current !== currentToken) {
+        throw new Error('Session changed during request');
+      }
+      token = currentToken;
+    } else {
+      if (localStorage.getItem('refreshToken') !== priorRefreshToken) {
+        throw new Error('Session changed during request');
+      }
+      token = await this.refreshAccessToken(previousToken);
+    }
+    headers.set('Authorization', `Bearer ${token}`);
+    return fetch(url, { ...options, headers });
+  }
+
+  private lastRotation?: { previous: string; current: string };
 
   // Authentication APIs
   async login(credentials: LoginRequest): Promise<{ user: User; token: string; refreshToken: string }> {
@@ -184,8 +250,9 @@ class ApiService {
 
     const data = await this.handleResponse<any>(response);
     
-    // Store anonymous token
     localStorage.setItem('token', data.token);
+    localStorage.removeItem('refreshToken');
+    if (data.refreshToken) localStorage.setItem('refreshToken', data.refreshToken);
     localStorage.setItem('user', JSON.stringify(data.user));
     
     return data;
@@ -193,7 +260,7 @@ class ApiService {
 
   async logout(): Promise<void> {
     try {
-      await fetch(`${API_BASE_URL}/auth/logout`, {
+      await this.authenticatedFetch(`${API_BASE_URL}/auth/logout`, {
         method: 'POST',
         headers: {
           ...this.getAuthHeader(),
@@ -209,7 +276,7 @@ class ApiService {
   }
 
   async verifyToken(): Promise<{ valid: boolean; user: User }> {
-    const response = await fetch(`${API_BASE_URL}/auth/verify`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/auth/verify`, {
       method: 'GET',
       headers: this.getAuthHeader(),
     });
@@ -218,7 +285,7 @@ class ApiService {
   }
 
   async getCurrentUser(): Promise<{ user: User }> {
-    const response = await fetch(`${API_BASE_URL}/auth/me`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/auth/me`, {
       method: 'GET',
       headers: this.getAuthHeader(),
     });
@@ -228,7 +295,7 @@ class ApiService {
 
   // Session Management APIs
   async createSession(sessionData: CreateSessionRequest): Promise<{ session: Session }> {
-    const response = await fetch(`${API_BASE_URL}/sessions/create`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/sessions/create`, {
       method: 'POST',
       headers: {
         ...this.getAuthHeader(),
@@ -250,7 +317,7 @@ class ApiService {
     if (filters?.severity) params.append('severity', filters.severity);
     if (filters?.limit) params.append('limit', filters.limit.toString());
 
-    const response = await fetch(`${API_BASE_URL}/sessions/available?${params}`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/sessions/available?${params}`, {
       method: 'GET',
       headers: this.getAuthHeader(),
     });
@@ -268,7 +335,7 @@ class ApiService {
     if (filters?.page) params.append('page', filters.page.toString());
     if (filters?.limit) params.append('limit', filters.limit.toString());
 
-    const response = await fetch(`${API_BASE_URL}/sessions/my-sessions?${params}`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/sessions/my-sessions?${params}`, {
       method: 'GET',
       headers: this.getAuthHeader(),
     });
@@ -277,7 +344,7 @@ class ApiService {
   }
 
   async getSession(sessionId: string): Promise<{ session: Session; messages: Message[]; messageCount: number }> {
-    const response = await fetch(`${API_BASE_URL}/sessions/${sessionId}`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/sessions/${sessionId}`, {
       method: 'GET',
       headers: this.getAuthHeader(),
     });
@@ -286,7 +353,7 @@ class ApiService {
   }
 
   async acceptSession(sessionId: string, welcomeMessage?: string): Promise<{ session: Session }> {
-    const response = await fetch(`${API_BASE_URL}/sessions/${sessionId}/accept`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/sessions/${sessionId}/accept`, {
       method: 'POST',
       headers: {
         ...this.getAuthHeader(),
@@ -299,7 +366,7 @@ class ApiService {
   }
 
   async declineSession(sessionId: string, reason?: string): Promise<{ message: string }> {
-    const response = await fetch(`${API_BASE_URL}/sessions/${sessionId}/decline`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/sessions/${sessionId}/decline`, {
       method: 'POST',
       headers: {
         ...this.getAuthHeader(),
@@ -314,7 +381,7 @@ class ApiService {
 
 
   async closeSession(sessionId: string, rating?: number, feedback?: string, notes?: string): Promise<{ session: Session }> {
-    const response = await fetch(`${API_BASE_URL}/sessions/${sessionId}/close`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/sessions/${sessionId}/close`, {
       method: 'POST',
       headers: {
         ...this.getAuthHeader(),
@@ -327,7 +394,7 @@ class ApiService {
   }
 
   async startChatbotSession(sessionId: string): Promise<{ session: Session; welcomeMessage: Message }> {
-    const response = await fetch(`${API_BASE_URL}/sessions/${sessionId}/start-chatbot`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/sessions/${sessionId}/start-chatbot`, {
       method: 'POST',
       headers: {
         ...this.getAuthHeader(),
@@ -341,7 +408,7 @@ class ApiService {
 
   // Message APIs
   async sendMessage(messageData: SendMessageRequest): Promise<{ messageData: Message }> {
-    const response = await fetch(`${API_BASE_URL}/messages`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/messages`, {
       method: 'POST',
       headers: {
         ...this.getAuthHeader(),
@@ -363,7 +430,7 @@ class ApiService {
     if (options?.before) params.append('before', options.before);
     if (options?.after) params.append('after', options.after);
 
-    const response = await fetch(`${API_BASE_URL}/messages/session/${sessionId}?${params}`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/messages/session/${sessionId}?${params}`, {
       method: 'GET',
       headers: this.getAuthHeader(),
     });
@@ -373,7 +440,7 @@ class ApiService {
 
   // AI Chatbot APIs
   async sendAiMessage(message: string, context?: any): Promise<{ response: any; sessionId: string; conversationId: string }> {
-    const response = await fetch(`${API_BASE_URL}/ai/chat`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/ai/chat`, {
       method: 'POST',
       headers: {
         ...this.getAuthHeader(),
@@ -386,7 +453,7 @@ class ApiService {
   }
 
   async continueAiConversation(conversationId: string, sessionId: string, message: string): Promise<{ response: any }> {
-    const response = await fetch(`${API_BASE_URL}/ai/continue`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/ai/continue`, {
       method: 'POST',
       headers: {
         ...this.getAuthHeader(),
@@ -400,7 +467,7 @@ class ApiService {
 
   // Questionnaire APIs
   async getQuestionnaire(type: 'PHQ-9' | 'GAD-7' | 'GHQ-12' | 'GHQ-28'): Promise<any> {
-    const response = await fetch(`${API_BASE_URL}/questionnaires/type/${type}`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/questionnaires/type/${type}`, {
       method: 'GET',
       headers: this.getAuthHeader(),
     });
@@ -409,7 +476,7 @@ class ApiService {
   }
 
   async startQuestionnaireSession(questionnaireId: string, questionnaireType: string): Promise<any> {
-    const response = await fetch(`${API_BASE_URL}/responses/start`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/responses/start`, {
       method: 'POST',
       headers: {
         ...this.getAuthHeader(),
@@ -422,7 +489,7 @@ class ApiService {
   }
 
   async submitQuestionnaireAnswer(sessionId: string, questionNumber: number, selectedValue: number): Promise<any> {
-    const response = await fetch(`${API_BASE_URL}/responses/submit-answer`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/responses/submit-answer`, {
       method: 'POST',
       headers: {
         ...this.getAuthHeader(),
@@ -435,7 +502,7 @@ class ApiService {
   }
 
   async completeQuestionnaire(sessionId: string): Promise<any> {
-    const response = await fetch(`${API_BASE_URL}/responses/complete`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/responses/complete`, {
       method: 'POST',
       headers: {
         ...this.getAuthHeader(),
@@ -457,7 +524,7 @@ class ApiService {
     deviceType?: string;
     notes?: string;
   }): Promise<any> {
-    const response = await fetch(`${API_BASE_URL}/assessment/submit`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/assessment/submit`, {
       method: 'POST',
       headers: {
         ...this.getAuthHeader(),
@@ -470,7 +537,7 @@ class ApiService {
   }
 
   async getLatestAssessment(): Promise<any> {
-    const response = await fetch(`${API_BASE_URL}/assessment/latest`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/assessment/latest`, {
       method: 'GET',
       headers: this.getAuthHeader(),
     });
@@ -482,7 +549,7 @@ class ApiService {
     const params = new URLSearchParams();
     if (limit) params.append('limit', limit.toString());
 
-    const response = await fetch(`${API_BASE_URL}/assessment/history?${params}`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/assessment/history?${params}`, {
       method: 'GET',
       headers: this.getAuthHeader(),
     });
@@ -491,7 +558,7 @@ class ApiService {
   }
 
   async getAssessment(sessionId: string): Promise<any> {
-    const response = await fetch(`${API_BASE_URL}/assessment/${sessionId}`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/assessment/${sessionId}`, {
       method: 'GET',
       headers: this.getAuthHeader(),
     });
@@ -507,7 +574,7 @@ class ApiService {
     sessionId?: string;
     triggerMessage?: string;
   }): Promise<any> {
-    const response = await fetch(`${API_BASE_URL}/crisis/create`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/crisis/create`, {
       method: 'POST',
       headers: {
         ...this.getAuthHeader(),
@@ -523,7 +590,7 @@ class ApiService {
     const params = new URLSearchParams();
     if (location) params.append('location', location);
 
-    const response = await fetch(`${API_BASE_URL}/crisis/resources?${params}`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/crisis/resources?${params}`, {
       method: 'GET',
     });
 
@@ -537,7 +604,11 @@ class ApiService {
 
   getCurrentUserFromStorage(): User | null {
     const userStr = localStorage.getItem('user');
-    return userStr ? JSON.parse(userStr) : null;
+    try {
+      return userStr ? JSON.parse(userStr) : null;
+    } catch {
+      return null;
+    }
   }
 
   getUserRole(): string | null {
@@ -548,7 +619,7 @@ class ApiService {
   // Health check method to test connection
   async healthCheck(): Promise<{ status: string; timestamp: string }> {
     try {
-      const response = await fetch(`${API_SERVER_URL}/health`, {
+      const response = await fetch(`${API_BASE_URL}/health`, {
         method: 'GET',
         headers: {
           'Content-Type': 'application/json',
@@ -557,6 +628,7 @@ class ApiService {
 
       return await this.handleResponse<any>(response);
     } catch (error) {
+      if (error instanceof ApiError) throw error;
       console.error('Health check failed:', error);
       throw new Error(`Unable to connect to the backend server at ${API_SERVER_URL}. Please start the backend and check VITE_API_URL.`);
     }
@@ -564,7 +636,7 @@ class ApiService {
 
   // AI Chatbot APIs
   async sendChatMessage(message: string, conversationId?: string): Promise<any> {
-    const response = await fetch(`${API_BASE_URL}/ai/chat`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/ai/chat`, {
       method: 'POST',
       headers: {
         ...this.getAuthHeader(),
@@ -585,7 +657,7 @@ class ApiService {
       params.append('limit', limit.toString());
     }
 
-    const response = await fetch(`${API_BASE_URL}/ai/chats?${params}`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/ai/chats?${params}`, {
       method: 'GET',
       headers: this.getAuthHeader(),
     });
@@ -594,7 +666,7 @@ class ApiService {
   }
 
   async createNewChat(title?: string): Promise<any> {
-    const response = await fetch(`${API_BASE_URL}/ai/chats/new`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/ai/chats/new`, {
       method: 'POST',
       headers: {
         ...this.getAuthHeader(),
@@ -609,7 +681,7 @@ class ApiService {
   }
 
   async getChat(chatId: string): Promise<any> {
-    const response = await fetch(`${API_BASE_URL}/ai/chats/${chatId}`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/ai/chats/${chatId}`, {
       method: 'GET',
       headers: this.getAuthHeader(),
     });
@@ -618,7 +690,7 @@ class ApiService {
   }
 
   async getActiveChat(): Promise<any> {
-    const response = await fetch(`${API_BASE_URL}/ai/chats/active/current`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/ai/chats/active/current`, {
       method: 'GET',
       headers: this.getAuthHeader(),
     });
@@ -627,7 +699,7 @@ class ApiService {
   }
 
   async closeChat(chatId: string): Promise<any> {
-    const response = await fetch(`${API_BASE_URL}/ai/chats/${chatId}/close`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/ai/chats/${chatId}/close`, {
       method: 'PATCH',
       headers: this.getAuthHeader(),
     });
@@ -662,7 +734,7 @@ class ApiService {
       });
     }
 
-    const response = await fetch(`${API_BASE_URL}/notes?${params}`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/notes?${params}`, {
       method: 'GET',
       headers: this.getAuthHeader(),
     });
@@ -671,7 +743,7 @@ class ApiService {
   }
 
   async getNote(noteId: string): Promise<any> {
-    const response = await fetch(`${API_BASE_URL}/notes/${noteId}`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/notes/${noteId}`, {
       method: 'GET',
       headers: this.getAuthHeader(),
     });
@@ -692,7 +764,7 @@ class ApiService {
     followUpNotes?: string;
     status?: string;
   }): Promise<any> {
-    const response = await fetch(`${API_BASE_URL}/notes`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/notes`, {
       method: 'POST',
       headers: {
         ...this.getAuthHeader(),
@@ -715,7 +787,7 @@ class ApiService {
     followUpNotes?: string;
     status?: string;
   }): Promise<any> {
-    const response = await fetch(`${API_BASE_URL}/notes/${noteId}`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/notes/${noteId}`, {
       method: 'PUT',
       headers: {
         ...this.getAuthHeader(),
@@ -728,7 +800,7 @@ class ApiService {
   }
 
   async deleteNote(noteId: string): Promise<any> {
-    const response = await fetch(`${API_BASE_URL}/notes/${noteId}`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/notes/${noteId}`, {
       method: 'DELETE',
       headers: this.getAuthHeader(),
     });
@@ -737,7 +809,7 @@ class ApiService {
   }
 
   async getNotesStats(): Promise<any> {
-    const response = await fetch(`${API_BASE_URL}/notes/stats/summary`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/notes/stats/summary`, {
       method: 'GET',
       headers: this.getAuthHeader(),
     });
@@ -753,7 +825,7 @@ class ApiService {
     if (options?.page) params.append('page', options.page.toString());
     if (options?.limit) params.append('limit', options.limit.toString());
 
-    const response = await fetch(`${API_BASE_URL}/notes/patient/${patientId}?${params}`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/notes/patient/${patientId}?${params}`, {
       method: 'GET',
       headers: this.getAuthHeader(),
     });
@@ -762,7 +834,7 @@ class ApiService {
   }
 
   async getNoteTags(): Promise<any> {
-    const response = await fetch(`${API_BASE_URL}/notes/tags/all`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/notes/tags/all`, {
       method: 'GET',
       headers: this.getAuthHeader(),
     });
@@ -775,7 +847,7 @@ class ApiService {
     params.append('query', query);
     if (limit) params.append('limit', limit.toString());
 
-    const response = await fetch(`${API_BASE_URL}/notes/search-patients?${params}`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/notes/search-patients?${params}`, {
       method: 'GET',
       headers: this.getAuthHeader(),
     });
@@ -788,7 +860,7 @@ class ApiService {
   // Admin Analytics APIs
   async getAdminAnalytics(timeRange?: string): Promise<any> {
     const params = timeRange ? `?timeRange=${timeRange}` : '';
-    const response = await fetch(`${API_BASE_URL}/admin/analytics/overview${params}`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/admin/analytics/overview${params}`, {
       method: 'GET',
       headers: this.getAuthHeader(),
     });
@@ -799,7 +871,7 @@ class ApiService {
 
   async getCrisisAnalytics(timeRange?: string): Promise<any> {
     const params = timeRange ? `?timeRange=${timeRange}` : '';
-    const response = await fetch(`${API_BASE_URL}/admin/analytics/crisis${params}`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/admin/analytics/crisis${params}`, {
       method: 'GET',
       headers: this.getAuthHeader(),
     });
@@ -810,7 +882,7 @@ class ApiService {
 
   async getUserAnalytics(timeRange?: string): Promise<any> {
     const params = timeRange ? `?timeRange=${timeRange}` : '';
-    const response = await fetch(`${API_BASE_URL}/admin/analytics/users${params}`, {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/admin/analytics/users${params}`, {
       method: 'GET',
       headers: this.getAuthHeader(),
     });

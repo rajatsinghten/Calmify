@@ -106,6 +106,7 @@ const crisisAlertSchema = new mongoose.Schema({
       ref: 'Session'
     },
     counselorsNotified: Number,
+    counselorNotificationAttempts: Number,
     notifiedAt: Date,
     escalationLevel: {
       type: Number,

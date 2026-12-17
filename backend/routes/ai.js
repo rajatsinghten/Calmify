@@ -47,7 +47,7 @@ const initializeGroq = () => {
 const groqClient = initializeGroq();
 
 // Psychology expert system prompt
-const PSYCHOLOGY_EXPERT_PROMPT = `You are Dr. Sarah, a compassionate and experienced clinical psychologist and mental health expert working for Calmify, a comprehensive mental health support platform. You specialize in cognitive behavioral therapy, mindfulness-based interventions, and crisis intervention.
+const PSYCHOLOGY_EXPERT_PROMPT = `You are Calmify’s AI assistant. Identify yourself as AI and never claim to be a clinician or to have contacted a person. You specialize in cognitive behavioral therapy, mindfulness-based interventions, and crisis intervention.
 
 Your role is to:
 - Provide empathetic, non-judgmental support and active listening
@@ -135,6 +135,7 @@ router.post('/chat',
       const crisisAnalysis = crisisDetection.analyzeMessageForCrisis(trimmedMessage);
       const crisisDetected = crisisAnalysis.isCrisis;
 
+      let counselorRequestAvailable = false;
       if (crisisDetected) {
         console.log('🚨 Crisis detected in AI chat:', {
           chatId: chat._id,
@@ -157,31 +158,17 @@ router.post('/chat',
           await alert.save();
 
           if (typeof crisisDetection.sendEmergencyNotifications === 'function') {
-            await crisisDetection.sendEmergencyNotifications(alert);
+            await crisisDetection.sendEmergencyNotifications(alert, req.app.get('io'));
           }
 
-          let crisisSession = null;
           if (
             crisisAnalysis.severity === 'critical' &&
             typeof crisisDetection.createCriticalCounselorRequest === 'function'
           ) {
-            crisisSession = await crisisDetection.createCriticalCounselorRequest(alert);
+            const crisisSession = await crisisDetection.createCriticalCounselorRequest(alert);
+            counselorRequestAvailable = Boolean(crisisSession);
           }
 
-          const io = req.app?.get?.('io');
-          if (io) {
-            io.to('crisis_responders').emit('crisis-alert', {
-              alert: {
-                _id: alert._id,
-                severity: alert.severity,
-                user: alert.user?._id || userId,
-                session: crisisSession?._id || null,
-                source: 'ai_chat',
-                confidence: crisisAnalysis.confidence
-              },
-              timestamp: new Date()
-            });
-          }
         } catch (crisisError) {
           console.error('❌ Error processing crisis alert in AI chat:', crisisError);
         }
@@ -262,7 +249,8 @@ router.post('/chat',
           crisisInfo: crisisDetected ? {
             severity: crisisAnalysis.severity,
             confidence: Math.round(crisisAnalysis.confidence * 100),
-            redirectToCounselor: crisisAnalysis.severity === 'critical'
+            redirectToCounselor: crisisAnalysis.severity === 'critical',
+            counselorRequestAvailable
           } : null,
           timestamp: new Date().toISOString(),
           title: chat.title
@@ -286,13 +274,13 @@ const generateFallbackResponse = (message) => {
   const crisisAnalysis = crisisDetection.analyzeMessageForCrisis(message);
   if (crisisAnalysis.isCrisis) {
     if (crisisAnalysis.severity === 'critical') {
-      return "I'm very concerned about what you've shared with me. Your life has value and there are people who want to help. I've immediately notified our crisis support team and they will reach out to you very soon. For immediate help: National Suicide Prevention Lifeline at 988, Crisis Text Line by texting HOME to 741741, or call 911 if you're in immediate danger. You don't have to go through this alone.";
+      return "I'm very concerned about what you've shared with me. Your life has value and there are people who want to help. For immediate help: National Suicide Prevention Lifeline at 988, Crisis Text Line by texting HOME to 741741, or call 911 if you're in immediate danger. You don't have to go through this alone.";
     }
-    return "I'm concerned about what you've shared, and I want you to know that support is available. Our team has been notified and someone will reach out to provide additional help. In the meantime, if you need immediate support: 988 for crisis support, or text HOME to 741741. You matter, and there are people who care about you.";
+    return "I'm concerned about what you've shared, and I want you to know that support is available. In the meantime, if you need immediate support: 988 for crisis support, or text HOME to 741741. You matter, and there are people who care about you.";
   }
 
   if (text.includes('hello') || text.includes('hi') || text.match(/^(good morning|good afternoon|good evening)/)) {
-    return "Hello! I'm Dr. Sarah, and I'm here to support you. It takes courage to reach out, and I'm glad you're here. How are you feeling today, and what would you like to talk about?";
+    return "Hello! I'm Calmify’s AI assistant, and I'm here to support you. It takes courage to reach out, and I'm glad you're here. How are you feeling today, and what would you like to talk about?";
   }
 
   if (text.includes('depressed') || text.includes('sad') || text.includes('hopeless') || text.includes('empty')) {

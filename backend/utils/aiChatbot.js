@@ -1188,11 +1188,6 @@ const generateResponse = (intent, userMessage) => {
   const randomIndex = Math.floor(Math.random() * responses.length);
   let response = responses[randomIndex];
   
-  // Add personalization for certain intents
-  if (intent === 'crisis') {
-    response += "\n\nA counselor will be notified about your message to provide additional support.";
-  }
-  
   if (intent === 'greeting') {
     const timeOfDay = getTimeOfDay();
     response = response.replace(/Hello!|Hi there!/, `Good ${timeOfDay}!`);

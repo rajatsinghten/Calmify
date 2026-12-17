@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
-import { apiService, User, LoginRequest, RegisterRequest } from '../services/api';
+import { ApiError, apiService, User, LoginRequest, RegisterRequest } from '../services/api';
 
 interface AuthContextType {
   user: User | null;
@@ -30,8 +30,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
   }, []);
 
   const initializeAuth = async () => {
+    const token = localStorage.getItem('token');
     try {
-      const token = localStorage.getItem('token');
       if (!token) {
         setIsLoading(false);
         return;
@@ -49,10 +49,13 @@ export function AuthProvider({ children }: AuthProviderProps) {
       }
     } catch (error) {
       console.error('Auth initialization failed:', error);
-      // Clear invalid tokens
-      localStorage.removeItem('token');
-      localStorage.removeItem('refreshToken');
-      localStorage.removeItem('user');
+      if (error instanceof ApiError && error.status === 401 && localStorage.getItem('token') === token) {
+        localStorage.removeItem('token');
+        localStorage.removeItem('refreshToken');
+        localStorage.removeItem('user');
+      } else if (localStorage.getItem('token') === token) {
+        setUser(apiService.getCurrentUserFromStorage());
+      }
     } finally {
       setIsLoading(false);
     }

@@ -163,6 +163,7 @@ userSchema.methods.updateLastActive = function() {
 // Remove sensitive fields from JSON output
 userSchema.methods.toJSON = function() {
   const userObject = this.toObject();
+  userObject.isAnonymous = Boolean(this.anonymousId && this.email === `${this.anonymousId}@anonymous.temp`);
   delete userObject.password;
   delete userObject.refreshTokenHash;
   return userObject;

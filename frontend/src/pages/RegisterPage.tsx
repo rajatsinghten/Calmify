@@ -4,7 +4,6 @@ import { useAuth } from '../contexts/AuthContext';
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Loader2, Eye, EyeOff, Info } from "lucide-react";
 
 export default function RegisterPage() {
@@ -15,7 +14,6 @@ export default function RegisterPage() {
     email: '',
     password: '',
     confirmPassword: '',
-    role: 'patient' as 'patient' | 'peer',
     profile: {
       firstName: '',
       lastName: '',
@@ -67,7 +65,7 @@ export default function RegisterPage() {
         username: formData.username,
         email: formData.email,
         password: formData.password,
-        role: formData.role,
+        role: 'patient',
         profile: {
           firstName: formData.profile.firstName,
           lastName: formData.profile.lastName,
@@ -120,13 +118,6 @@ export default function RegisterPage() {
         [name]: type === 'checkbox' ? checked : value
       }));
     }
-  };
-
-  const handleRoleChange = (value: 'patient' | 'peer') => {
-    setFormData(prev => ({
-      ...prev,
-      role: value
-    }));
   };
 
   // Show loading state while checking authentication
@@ -261,32 +252,6 @@ export default function RegisterPage() {
                   </div>
                 </div>
 
-                <div className="space-y-2">
-                  <Label htmlFor="role" className="font-medium text-foreground">Role *</Label>
-                  <Select 
-                    value={formData.role} 
-                    onValueChange={handleRoleChange} 
-                    disabled={isLoading}
-                  >
-                    <SelectTrigger className="bg-background/60 border-border text-foreground focus:border-primary focus:ring-primary">
-                      <SelectValue placeholder="Select your role" />
-                    </SelectTrigger>
-                    <SelectContent className="bg-card border-border text-foreground">
-                      <SelectItem value="patient">
-                        <div className="flex flex-col text-left">
-                          <span className="font-medium">Patient/Student</span>
-                          <span className="text-xs text-muted-foreground">Seeking mental health support</span>
-                        </div>
-                      </SelectItem>
-                      <SelectItem value="peer">
-                        <div className="flex flex-col text-left">
-                          <span className="font-medium">Peer Volunteer</span>
-                          <span className="text-xs text-muted-foreground">Trained to provide peer support</span>
-                        </div>
-                      </SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
               </div>
 
               {/* Profile Information */}

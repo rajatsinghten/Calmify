@@ -65,6 +65,10 @@ const verifyRefreshToken = (token) => {
 };
 
 module.exports = {
+  accessTokenLifetime: (token) => {
+    const { exp, iat } = jwt.decode(token);
+    return exp - iat;
+  },
   generateToken,
   verifyToken,
   generateAccessToken,
