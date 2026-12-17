@@ -49,6 +49,16 @@ Run the seed script below against a local Calmify database. It creates missing d
 
 `GET /health` checks whether the backend process is listening. `GET /api/health` returns HTTP 503 until MongoDB is connected. The backend retries the initial connection with backoff.
 
+### Connect the backend to MongoDB Atlas
+
+Calmify connects directly through the MongoDB driver. The ChatGPT Atlas plugin has a separate connection.
+
+- In Atlas, open **Connect → Drivers** for the target cluster. Use a database user with access to the Calmify database and allow the backend's outbound IP in Atlas.
+- For a backend running on your Mac, set the Atlas driver URI as `MONGODB_URI` in the ignored `backend/.env` file. For the hosted backend, set it in the Render service's environment. Include the intended database name in the URI.
+- Restart the backend and check `GET /api/health`. It returns HTTP 200 with `database: connected` once the connection is ready.
+
+Switching the URI leaves local data in the local database. Move users and other records separately if the Atlas database needs that data.
+
 ### 3. Frontend Setup
 1. Navigate to the frontend directory:
    ```bash

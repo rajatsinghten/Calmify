@@ -1,28 +1,41 @@
-import type { Types } from 'mongoose';
-
-export interface Account {
-  _id: Types.ObjectId;
-  email: string;
+export interface PublicAccount {
+  _id: string;
   username: string;
   role: string;
+  isAnonymous: boolean;
   anonymousId?: string;
+}
+
+export interface Account {
+  _id: string;
+  email: string;
+  role: string;
   isActive: boolean;
-  isOnline: boolean;
-  lastActive: Date;
-  suspendedUntil?: Date;
+  suspendedUntil?: string;
   tokenVersion: number;
   refreshTokenHash?: string | null;
-  comparePassword(password: string): Promise<boolean>;
-  save(): Promise<unknown>;
-  toJSON(): unknown;
+}
+
+export interface NewAccount {
+  username: string;
+  email: string;
+  password: string;
+  role: string;
+  anonymousId?: string;
+  profile?: object;
+  preferences?: object;
+  isActive?: boolean;
 }
 
 export interface Accounts {
-  prepare(input: { username: string; email: string; password: string; role: string;
-    anonymousId?: string; profile?: object; preferences?: object; isActive?: boolean }): Account;
+  allocateId(): string;
+  create(id: string, input: NewAccount, refreshTokenHash: string): Promise<PublicAccount>;
   exists(email: string, username: string): Promise<boolean>;
-  findByEmail(email: string): Promise<Account | null>;
+  authenticate(email: string, password: string): Promise<Account | null>;
   findById(id: string): Promise<Account | null>;
-  revokeTokens(id: Types.ObjectId): Promise<void>;
+  publicProfile(id: string): Promise<PublicAccount | null>;
+  recordLogin(account: Account, refreshTokenHash: string): Promise<PublicAccount | null>;
+  updateProfile(id: string, profile: Record<string, unknown>, preferences: Record<string, unknown>): Promise<PublicAccount | null>;
+  revokeTokens(id: string): Promise<void>;
   rotateRefreshToken(account: Account, previousHash: string, nextHash: string): Promise<boolean>;
 }

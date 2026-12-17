@@ -1,16 +1,17 @@
 import express, { type RequestHandler, type Response } from 'express';
 import mongoose from 'mongoose';
-import type { MessagingPersistence, MessageView, StoredMessage } from './persistence';
+import type { CarePort, SafetyPort, MessagingPersistence, MessageView } from './persistence';
 
 interface MessagingHttpDependencies {
   persistence: MessagingPersistence;
+  care: CarePort;
+  safety: Pick<SafetyPort, 'processStoredMessageForCrisis'>;
   auth: { authenticateToken: RequestHandler };
   validation: {
     validate(rules: unknown): RequestHandler;
     validateMessage: unknown;
     validateObjectIdParam(name: string): RequestHandler;
   };
-  processMessageForCrisis(message: StoredMessage): Promise<unknown>;
 }
 
 function sendError(res: Response, status: number, message: string, error?: unknown) {
@@ -47,17 +48,17 @@ function extractNormalizedText(body: { message?: unknown; content?: { text?: unk
 
 function sanitizeMessageForViewer(
   persistence: MessagingPersistence,
-  messageDoc: MessageView & { toObject?: () => MessageView },
-  viewerUser: Express.Request["user"]
+  messageDoc: MessageView,
+  viewerUser: { _id: string; role: string }
 ) {
   if (!messageDoc) return messageDoc;
-  const obj = typeof messageDoc.toObject === 'function' ? messageDoc.toObject() : { ...messageDoc };
+  const obj = structuredClone(messageDoc);
 
   if (obj.senderId) {
     obj.senderId = persistence.sanitizeUserForViewer(obj.senderId, viewerUser);
   }
 
-  if (obj.replyTo && typeof obj.replyTo === 'object' && !(obj.replyTo instanceof mongoose.Types.ObjectId)) {
+  if (obj.replyTo && typeof obj.replyTo === 'object') {
     if (obj.replyTo.metadata && obj.replyTo.metadata.isDeleted) {
       obj.replyTo.message = '[deleted]';
     }
@@ -69,19 +70,19 @@ function sanitizeMessageForViewer(
   return obj;
 }
 
-type UserReference = mongoose.Types.ObjectId | { _id: mongoose.Types.ObjectId };
+type UserReference = string | { _id: string };
 function canAccessSession(session: { patientId?: UserReference | null; helperId?: UserReference | null }, user: Express.Request["user"]) {
   if (!session || !user) return false;
   const userId = user._id.toString();
-  const patientId = session.patientId && (session.patientId._id ? session.patientId._id.toString() : session.patientId.toString());
-  const helperId = session.helperId && (session.helperId._id ? session.helperId._id.toString() : session.helperId.toString());
+  const patientId = session.patientId && (typeof session.patientId === 'string' ? session.patientId : session.patientId._id);
+  const helperId = session.helperId && (typeof session.helperId === 'string' ? session.helperId : session.helperId._id);
   const isPatient = Boolean(patientId && patientId === userId);
   const isHelper = Boolean(helperId && helperId === userId);
   const isAdmin = user.role === 'admin';
   return isPatient || isHelper || isAdmin;
 }
 
-export function createMessagingRouter({ persistence, auth, validation, processMessageForCrisis }: MessagingHttpDependencies) {
+export function createMessagingRouter({ persistence, care, safety, auth, validation }: MessagingHttpDependencies) {
   const router = express.Router();
 
   // Get unread message count for user
@@ -89,8 +90,8 @@ export function createMessagingRouter({ persistence, auth, validation, processMe
     auth.authenticateToken,
     async (req, res) => {
       try {
-        const sessionIds = await persistence.listSessionIds(req.user._id, ['active', 'escalated']);
-        const unreadCount = sessionIds.length ? await persistence.countUnread(sessionIds, req.user._id) : 0;
+        const sessionIds = await care.listSessionIds(String(req.user._id), ['active', 'escalated']);
+        const unreadCount = sessionIds.length ? await persistence.countUnread(sessionIds, String(req.user._id)) : 0;
 
         res.json({
           unreadCount
@@ -113,7 +114,7 @@ export function createMessagingRouter({ persistence, auth, validation, processMe
         const { page, limit, skip } = parsePagination(req.query, 50, 100);
 
         // Check if user has access to session (only patient, assigned helper, or admin)
-        const session = await persistence.findSession(sessionId);
+        const session = await care.findSession(sessionId);
         if (!session) {
           return res.status(404).json({
             error: 'Session not found'
@@ -126,12 +127,12 @@ export function createMessagingRouter({ persistence, auth, validation, processMe
           });
         }
 
-        let beforeDate: Date | undefined;
+        let beforeDate: string | undefined;
         if (before !== undefined) {
           if (typeof before !== 'string' || Number.isNaN(Date.parse(before))) {
             return res.status(400).json({ error: 'Invalid before timestamp' });
           }
-          beforeDate = new Date(before);
+          beforeDate = new Date(before).toISOString();
         }
 
         const messages = await persistence.listMessages(sessionId, beforeDate, skip, limit);
@@ -143,11 +144,11 @@ export function createMessagingRouter({ persistence, auth, validation, processMe
 
         if (unreadMessages.length > 0) {
           await Promise.all(
-            unreadMessages.map(msg => msg.markAsRead(req.user._id))
+            unreadMessages.map(msg => persistence.markRead(msg._id, String(req.user._id)))
           );
         }
 
-        const sanitizedMessages = messages.reverse().map(msg => sanitizeMessageForViewer(persistence, msg, req.user));
+        const sanitizedMessages = messages.reverse().map(msg => sanitizeMessageForViewer(persistence, msg, { _id: String(req.user._id), role: req.user.role }));
 
         res.json({
           messages: sanitizedMessages,
@@ -186,7 +187,7 @@ export function createMessagingRouter({ persistence, auth, validation, processMe
         }
 
         // Check if user has access to session
-        const session = await persistence.findSessionWithParticipants(sessionId, true);
+        const session = await care.findSessionWithParticipants(sessionId, true);
 
         if (!session) {
           return res.status(404).json({
@@ -227,18 +228,18 @@ export function createMessagingRouter({ persistence, auth, validation, processMe
 
         const newMessage = await persistence.createMessage({
           sessionId: session._id,
-          senderId: req.user._id,
+          senderId: String(req.user._id),
           message: normalizedText,
           senderRole: req.user.role || 'patient',
           messageType: 'text',
           replyTo: validatedReplyTo
         });
 
-        await session.incrementMessageCount();
+        await care.incrementSessionMessageCount(session._id);
 
         // Run crisis detection safely without failing message delivery on downstream errors
         try {
-          await processMessageForCrisis(newMessage);
+          await safety.processStoredMessageForCrisis(newMessage._id);
         } catch (crisisError) {
           console.error('Crisis detection processing error for message:', newMessage._id, crisisError);
         }
@@ -247,7 +248,7 @@ export function createMessagingRouter({ persistence, auth, validation, processMe
 
         res.status(201).json({
           message: 'Message sent successfully',
-          data: sanitizeMessageForViewer(persistence, populated, req.user)
+          data: sanitizeMessageForViewer(persistence, populated, { _id: String(req.user._id), role: req.user.role })
         });
       } catch (error) {
         console.error('Send message error:', error);
@@ -292,7 +293,7 @@ export function createMessagingRouter({ persistence, auth, validation, processMe
           });
         }
 
-        const session = await persistence.findSession(message.sessionId);
+        const session = await care.findSession(message.sessionId);
         if (!session || session.status === 'closed') {
           return res.status(400).json({
             error: 'Cannot edit messages in a closed session'
@@ -301,27 +302,18 @@ export function createMessagingRouter({ persistence, auth, validation, processMe
 
         // Cannot edit messages older than 15 minutes
         const fifteenMinutesAgo = new Date(Date.now() - 15 * 60 * 1000);
-        if (message.createdAt < fifteenMinutesAgo) {
+        if (Date.parse(message.createdAt) < fifteenMinutesAgo.getTime()) {
           return res.status(400).json({
             error: 'Cannot edit messages older than 15 minutes'
           });
         }
 
-        message.metadata = message.metadata || {};
-        if (!message.metadata.isEdited) {
-          message.metadata.originalMessage = message.message;
-        }
-
-        message.message = normalizedText;
-        message.metadata.isEdited = true;
-        message.metadata.editedAt = new Date();
-
-        await message.save();
-        const populated = await persistence.populateMessage(message, 'none');
+        const updated = await persistence.editMessage(message._id, normalizedText);
+        const populated = await persistence.populateMessage(updated, 'none');
 
         res.json({
           message: 'Message updated successfully',
-          data: sanitizeMessageForViewer(persistence, populated, req.user)
+          data: sanitizeMessageForViewer(persistence, populated, { _id: String(req.user._id), role: req.user.role })
         });
       } catch (error) {
         console.error('Edit message error:', error);
@@ -345,7 +337,7 @@ export function createMessagingRouter({ persistence, auth, validation, processMe
           });
         }
 
-        const session = await persistence.findSession(message.sessionId);
+        const session = await care.findSession(message.sessionId);
         const isSender = Boolean(message.senderId && message.senderId.toString() === req.user._id.toString());
         const isAdmin = req.user.role === 'admin';
         const isAssignedCounselor = Boolean(
@@ -361,7 +353,7 @@ export function createMessagingRouter({ persistence, auth, validation, processMe
           });
         }
 
-        await message.softDelete();
+        await persistence.deleteMessage(message._id);
 
         res.json({
           message: 'Message deleted successfully'
@@ -401,7 +393,7 @@ export function createMessagingRouter({ persistence, auth, validation, processMe
           });
         }
 
-        const session = await persistence.findSession(message.sessionId);
+        const session = await care.findSession(message.sessionId);
         if (!session) {
           return res.status(404).json({
             error: 'Session not found'
@@ -423,11 +415,11 @@ export function createMessagingRouter({ persistence, auth, validation, processMe
           });
         }
 
-        await message.addReaction(req.user._id, emoji.trim());
+        const reactions = await persistence.reactToMessage(message._id, String(req.user._id), emoji.trim());
 
         res.json({
           message: 'Reaction added successfully',
-          reactions: message.reactions
+          reactions
         });
       } catch (error) {
         console.error('Add reaction error:', error);

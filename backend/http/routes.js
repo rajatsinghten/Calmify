@@ -1,14 +1,25 @@
 const { createIdentityRouter } = require('@calmify/identity');
 const { createMessagingRouter } = require('@calmify/messaging');
 const { auth, jwt, validation } = require('../utils');
-const { processMessageForCrisis } = require('../utils/crisisDetection');
 const { accounts } = require('../infrastructure/repositories/accounts');
 const { messaging } = require('../infrastructure/repositories/messaging');
+const { care } = require('../infrastructure/repositories/care');
+const { safety } = require('../infrastructure/repositories/safety');
+
+const domainAuth = {
+  requireAdmin: auth.requireAdmin,
+  authenticateToken(req, res, next) {
+    return auth.authenticateToken(req, res, () => {
+      req.user = { _id: String(req.user._id), role: req.user.role };
+      next();
+    });
+  }
+};
 
 // Route groups mark domain ownership while the API still runs in one process.
 const routeGroups = {
   identity: {
-    auth: createIdentityRouter({ accounts, auth, jwt, validation })
+    auth: createIdentityRouter({ accounts, auth: domainAuth, jwt, validation })
   },
   care: {
     sessions: require('../routes/sessions'),
@@ -19,7 +30,7 @@ const routeGroups = {
     notes: require('../routes/notes')
   },
   messaging: {
-    messages: createMessagingRouter({ persistence: messaging, auth, validation, processMessageForCrisis })
+    messages: createMessagingRouter({ persistence: messaging, care, safety, auth: domainAuth, validation })
   },
   safety: {
     crisis: require('../routes/crisis'),

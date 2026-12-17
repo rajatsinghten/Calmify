@@ -1,7 +1,7 @@
 import type { Server as HttpServer } from 'node:http';
 import { Server } from 'socket.io';
 import mongoose from 'mongoose';
-import type { MessagingPersistence, Participant, SessionRecord, SocketAccount, StoredMessage } from '../persistence';
+import type { CarePort, SafetyPort, MessagingPersistence, Participant, SessionRecord, SocketAccount, StoredMessage, SessionPatch, PresencePort } from '../persistence';
 import { createSocketAuthenticator, type AuthenticatedSocket } from './authenticate';
 
 // Helper to mask user identity when anonymousMode is enabled
@@ -22,11 +22,10 @@ const SEVERITY_ORDER: Record<string, number> = { mild: 1, moderate: 2, severe: 3
 
 interface RealtimeDependencies {
   persistence: MessagingPersistence;
+  care: CarePort;
+  safety: SafetyPort;
+  presence: PresencePort;
   corsOriginValidator(origin: string | undefined, callback: (error: Error | null, allow?: boolean) => void): void;
-  processMessageForCrisis(message: StoredMessage): Promise<{
-    alert?: { _id: mongoose.Types.ObjectId; severity: string; user: Participant | null };
-    analysis: { confidence: number };
-  }>;
   generateAIResponse(message: StoredMessage, session: SessionRecord, user: SocketAccount): Promise<{
     content: { text: string };
     metadata?: unknown;
@@ -35,7 +34,7 @@ interface RealtimeDependencies {
 
 export function attachRealtimeGateway(
   server: HttpServer,
-  { persistence, corsOriginValidator, processMessageForCrisis, generateAIResponse }: RealtimeDependencies
+  { persistence, care, safety, presence, corsOriginValidator, generateAIResponse }: RealtimeDependencies
 ) {
   const io = new Server(server, {
     cors: {
@@ -45,31 +44,12 @@ export function attachRealtimeGateway(
     }
   });
 
-  io.use(createSocketAuthenticator(persistence));
+  io.use(createSocketAuthenticator(presence));
   // Socket.io connection handling
   io.on('connection', async (socket) => {
     const client = socket as AuthenticatedSocket;
     // Update user online status and join personal notification room
     client.join(`user_${client.userId}`);
-
-    try {
-      await persistence.setPresence(client.userId, true);
-    } catch (error) {
-      console.error('Error updating user online status:', error);
-    }
-
-    // Join user to their active session rooms
-    try {
-      const sessionIds = await persistence.listSessionIds(client.userId, ['active', 'waiting', 'escalated']);
-      for (const id of sessionIds) client.join(`session_${id}`);
-
-      // Join counselors/admins to crisis alert room
-      if (['counselor', 'admin'].includes(client.user.role)) {
-        client.join('crisis_responders');
-      }
-    } catch (error) {
-      console.error('Error joining session rooms:', error);
-    }
 
     // Add rate limiting for socket operations
     client.lastSessionAction = 0;
@@ -110,7 +90,7 @@ export function attachRealtimeGateway(
           return;
         }
 
-        const session = await persistence.findSessionWithParticipants(sessionId, false);
+        const session = await care.findSessionWithParticipants(sessionId, false);
 
         if (!session) {
           client.emit('error', {
@@ -216,7 +196,7 @@ export function attachRealtimeGateway(
         }
 
         // Validate session and permissions
-        const session = await persistence.findSession(sessionId);
+        const session = await care.findSession(sessionId);
         if (!session) {
           client.emit('error', {
             event: 'send-message',
@@ -277,15 +257,17 @@ export function attachRealtimeGateway(
           senderRole: client.user.role,
           messageType: safeMessageType,
           replyTo: validReplyTo,
-          createdAt: messageTimestamp
+          createdAt: messageTimestamp.toISOString()
         });
 
-        await session.incrementMessageCount();
+        await care.incrementSessionMessageCount(session._id);
         const populatedMessage = await persistence.populateMessage(newMessage, validReplyTo ? 'socket' : 'none');
 
         // Process message for crisis detection
+        let crisisDetected = false;
         try {
-          const crisisResult = await processMessageForCrisis(newMessage);
+          const crisisResult = await safety.processStoredMessageForCrisis(newMessage._id);
+          crisisDetected = crisisResult.analysis.isCrisis;
 
           if (crisisResult.alert) {
             io.to('crisis_responders').emit('crisis-alert', {
@@ -323,7 +305,7 @@ export function attachRealtimeGateway(
             messageType: newMessage.messageType,
             createdAt: messageTimestamp.toISOString(),
             replyTo: newMessage.replyTo,
-            crisisDetected: !!(newMessage.crisisDetection && newMessage.crisisDetection.isCrisis)
+            crisisDetected: crisisDetected
           },
           timestamp: messageTimestamp
         });
@@ -343,7 +325,7 @@ export function attachRealtimeGateway(
                 metadata: aiResponseData.metadata
               });
 
-              await session.incrementMessageCount();
+              await care.incrementSessionMessageCount(session._id);
 
               io.to(`session_${sessionId}`).emit('new-message', {
                 message: {
@@ -395,7 +377,7 @@ export function attachRealtimeGateway(
           return;
         }
 
-        const session = await persistence.findSession(sessionId);
+        const session = await care.findSession(sessionId);
         if (!session) {
           client.emit('error', {
             event: 'escalate-session',
@@ -434,7 +416,7 @@ export function attachRealtimeGateway(
           return;
         }
 
-        let newSession: Awaited<ReturnType<MessagingPersistence['createEscalatedSession']>> | null = null;
+        let newSession: Awaited<ReturnType<CarePort['createEscalatedSession']>> | null = null;
         const safeReason = typeof reason === 'string' ? reason.trim().slice(0, 500) : 'Escalated via session';
 
         // Check if escalating from peer to counselor
@@ -448,14 +430,14 @@ export function attachRealtimeGateway(
           }
 
           const previousHelperId = session.helperId;
-          session.status = 'escalated';
-          session.endedAt = new Date();
-          session.metadata = session.metadata || {};
-          session.metadata.escalationReason = safeReason;
-          await session.save();
+          await care.updateSession(session._id, {
+            status: 'escalated',
+            endedAt: new Date().toISOString(),
+            escalationReason: safeReason
+          });
 
           // Create a new counselor session request
-          newSession = await persistence.createEscalatedSession({
+          newSession = await care.createEscalatedSession({
             patientId: session.patientId,
             severity: newSeverity,
             title: `Escalated from Peer Support - ${session.title || 'Support Needed'}`,
@@ -488,7 +470,7 @@ export function attachRealtimeGateway(
           }
 
         } else {
-          await session.escalateSession(newSeverity, safeReason);
+          await care.escalateSession(session._id, newSeverity, safeReason);
         }
 
         if (targetHelperType === 'counselor' && session.helperType === 'peer') {
@@ -582,7 +564,7 @@ export function attachRealtimeGateway(
             });
             return;
           }
-          const session = await persistence.findSession(sessionId);
+          const session = await care.findSession(sessionId);
           if (!session) {
             client.emit('error', {
               event: 'crisis-alert',
@@ -604,7 +586,7 @@ export function attachRealtimeGateway(
 
         client.lastCrisisAlertAt = now;
 
-        const alert = await persistence.createCrisisAlert({
+        const alert = await safety.createCrisisAlert({
           user: client.userId,
           session: verifiedSessionId,
           severity,
@@ -693,7 +675,7 @@ export function attachRealtimeGateway(
           return;
         }
 
-        const session = await persistence.findSession(sessionId);
+        const session = await care.findSession(sessionId);
         if (!session) {
           client.emit('error', {
             event: 'session-status',
@@ -743,27 +725,27 @@ export function attachRealtimeGateway(
         }
 
         const oldStatus = session.status;
-        session.status = status;
+        const patch: SessionPatch = { status };
 
         if (status === 'active' && !session.startedAt) {
-          session.startedAt = new Date();
+          patch.startedAt = new Date().toISOString();
         } else if (status === 'closed' && !session.endedAt) {
-          session.endedAt = new Date();
+          patch.endedAt = new Date().toISOString();
           // Only patient may submit rating/feedback; only helper/admin may write sessionNotes
           if (isPatient) {
             if (typeof additionalData.rating === 'number' && additionalData.rating >= 1 && additionalData.rating <= 5 && !session.rating) {
-              session.rating = additionalData.rating;
+              patch.rating = additionalData.rating;
             }
             if (typeof additionalData.feedback === 'string' && !session.feedback) {
-              session.feedback = additionalData.feedback.trim().slice(0, 1000);
+              patch.feedback = additionalData.feedback.trim().slice(0, 1000);
             }
           }
           if ((isHelper || isAdmin) && typeof additionalData.notes === 'string') {
-            session.sessionNotes = additionalData.notes.trim().slice(0, 2000);
+            patch.sessionNotes = additionalData.notes.trim().slice(0, 2000);
           }
         }
 
-        await session.save();
+        await care.updateSession(session._id, patch);
 
         io.to(`session_${sessionId}`).emit('session-status-updated', {
           sessionId,
@@ -775,9 +757,9 @@ export function attachRealtimeGateway(
           },
           session: {
             _id: session._id,
-            status: session.status,
-            startedAt: session.startedAt,
-            endedAt: session.endedAt
+            status,
+            startedAt: patch.startedAt ?? session.startedAt,
+            endedAt: patch.endedAt ?? session.endedAt
           }
         });
 
@@ -847,7 +829,7 @@ export function attachRealtimeGateway(
           return;
         }
 
-        await persistence.setPresence(client.userId, status !== 'offline');
+        await presence.setPresence(client.userId, status !== 'offline');
 
         // Scope presence broadcast strictly to the user's joined session rooms (not globally)
         const sanitized = sanitizeSocketUser(client.user);
@@ -875,7 +857,7 @@ export function attachRealtimeGateway(
     // Handle disconnection
     client.on('disconnect', async () => {
       try {
-        await persistence.setPresence(client.userId, false);
+        await presence.setPresence(client.userId, false);
 
         const sanitized = sanitizeSocketUser(client.user);
 
@@ -903,6 +885,27 @@ export function attachRealtimeGateway(
         console.error('Error handling disconnect:', error);
       }
     });
+
+    // Register handlers before awaiting database work so the first client event is received.
+    try {
+      await presence.setPresence(client.userId, true);
+    } catch (error) {
+      console.error('Error updating user online status:', error);
+    }
+
+    // Join user to their active session rooms
+    try {
+      const sessionIds = await care.listSessionIds(client.userId, ['active', 'waiting', 'escalated']);
+      if (!client.connected) return;
+      for (const id of sessionIds) client.join(`session_${id}`);
+
+      // Join counselors/admins to crisis alert room
+      if (['counselor', 'admin'].includes(client.user.role)) {
+        client.join('crisis_responders');
+      }
+    } catch (error) {
+      console.error('Error joining session rooms:', error);
+    }
   });
 
   return io;

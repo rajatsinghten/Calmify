@@ -35,6 +35,12 @@ const hashRefreshToken = (token: string) => (
 const ALLOWED_PROFILE_FIELDS = ['firstName', 'lastName', 'age', 'bio', 'avatar'];
 const ALLOWED_PREFERENCE_FIELDS = ['crisisAlerts', 'emailNotifications', 'anonymousMode'];
 
+function pickFields(value: unknown, fields: string[]) {
+  if (!value || typeof value !== 'object') return {};
+  const input = value as Record<string, unknown>;
+  return Object.fromEntries(fields.filter(field => Object.hasOwn(input, field)).map(field => [field, input[field]]));
+}
+
 interface IdentityDependencies {
   accounts: Accounts;
   auth: { authenticateToken: RequestHandler; requireAdmin: RequestHandler };
@@ -46,8 +52,8 @@ interface IdentityDependencies {
     validateProfileUpdate: unknown;
   };
   jwt: {
-    generateAccessToken(account: Account): string;
-    generateRefreshToken(account: Account): string;
+    generateAccessToken(account: Pick<Account, '_id' | 'email' | 'role' | 'tokenVersion'>): string;
+    generateRefreshToken(account: Pick<Account, '_id' | 'email' | 'role' | 'tokenVersion'>): string;
     verifyRefreshToken(token: string): { id: string; type: string; tokenVersion?: number };
     accessTokenLifetime(token: string): number;
   };
@@ -55,6 +61,14 @@ interface IdentityDependencies {
 
 export function createIdentityRouter({ accounts, auth, validation, jwt }: IdentityDependencies) {
   const router = express.Router();
+
+  async function registerAccount(input: import('./accounts').NewAccount) {
+    const claims = { _id: accounts.allocateId(), email: input.email, role: input.role, tokenVersion: 0 };
+    const token = jwt.generateAccessToken(claims);
+    const refreshToken = jwt.generateRefreshToken(claims);
+    const user = await accounts.create(claims._id, input, hashRefreshToken(refreshToken));
+    return { user, token, refreshToken };
+  }
 
   // Register new patient user
   router.post('/register',
@@ -85,22 +99,17 @@ export function createIdentityRouter({ accounts, auth, validation, jwt }: Identi
         }
 
         // Create new patient user
-        const user = accounts.prepare({
+        const { user, token, refreshToken } = await registerAccount({
           username,
           email,
           password,
           role: 'patient'
         });
 
-        const token = jwt.generateAccessToken(user);
-        const refreshToken = jwt.generateRefreshToken(user);
-        user.refreshTokenHash = hashRefreshToken(refreshToken);
-
-        await user.save();
 
         res.status(201).json({
           message: 'User registered successfully',
-          user: user.toJSON(),
+          user,
           token,
           refreshToken,
           role: user.role
@@ -151,7 +160,7 @@ export function createIdentityRouter({ accounts, auth, validation, jwt }: Identi
         }
 
         // Create new admin/counselor user with extended profile
-        const user = accounts.prepare({
+        const { user, token, refreshToken } = await registerAccount({
           username,
           email,
           password,
@@ -170,17 +179,12 @@ export function createIdentityRouter({ accounts, auth, validation, jwt }: Identi
           isActive: true
         });
 
-        const token = jwt.generateAccessToken(user);
-        const refreshToken = jwt.generateRefreshToken(user);
-        user.refreshTokenHash = hashRefreshToken(refreshToken);
-
-        await user.save();
 
         res.status(201).json({
           success: true,
           message: `${role.charAt(0).toUpperCase() + role.slice(1)} user registered successfully`,
           data: {
-            user: user.toJSON(),
+            user,
             tokens: {
               accessToken: token,
               refreshToken: refreshToken,
@@ -209,23 +213,15 @@ export function createIdentityRouter({ accounts, auth, validation, jwt }: Identi
         const { email, password } = req.body;
 
         // Find user by email
-        const user = await accounts.findByEmail(email);
+        const user = await accounts.authenticate(email, password);
         if (!user) {
           return res.status(401).json({
             error: 'Invalid email or password'
           });
         }
 
-        // Verify password before checking account status to avoid status enumeration
-        const isPasswordValid = await user.comparePassword(password);
-        if (!isPasswordValid) {
-          return res.status(401).json({
-            error: 'Invalid email or password'
-          });
-        }
-
         // Check account status uniformly after password verification
-        const isSuspended = Boolean(user.suspendedUntil && user.suspendedUntil > new Date());
+        const isSuspended = Boolean(user.suspendedUntil && Date.parse(user.suspendedUntil) > Date.now());
         if (!user.isActive || isSuspended) {
           return res.status(401).json({
             error: 'Invalid email or password'
@@ -236,14 +232,12 @@ export function createIdentityRouter({ accounts, auth, validation, jwt }: Identi
         const token = jwt.generateAccessToken(user);
         const refreshToken = jwt.generateRefreshToken(user);
 
-        user.lastActive = new Date();
-        user.isOnline = true;
-        user.refreshTokenHash = hashRefreshToken(refreshToken);
-        await user.save();
+        const publicUser = await accounts.recordLogin(user, hashRefreshToken(refreshToken));
+        if (!publicUser) return res.status(401).json({ error: 'Invalid email or password' });
 
         res.json({
           message: 'Login successful',
-          user: user.toJSON(),
+          user: publicUser,
           token,
           refreshToken,
           role: user.role
@@ -271,7 +265,7 @@ export function createIdentityRouter({ accounts, auth, validation, jwt }: Identi
         const randomPassword = crypto.randomBytes(24).toString('base64url');
 
         // Create temporary anonymous user
-        const anonymousUser = accounts.prepare({
+        const { user: anonymousUser, token, refreshToken } = await registerAccount({
           username: anonymousUsername,
           email: `${anonymousId}@anonymous.temp`,
           password: randomPassword,
@@ -284,11 +278,6 @@ export function createIdentityRouter({ accounts, auth, validation, jwt }: Identi
           }
         });
 
-        const token = jwt.generateAccessToken(anonymousUser);
-        const refreshToken = jwt.generateRefreshToken(anonymousUser);
-        anonymousUser.refreshTokenHash = hashRefreshToken(refreshToken);
-
-        await anonymousUser.save();
 
         res.status(201).json({
           message: 'Anonymous session created',
@@ -318,11 +307,13 @@ export function createIdentityRouter({ accounts, auth, validation, jwt }: Identi
     auth.authenticateToken,
     async (req, res) => {
       try {
+        const user = await accounts.publicProfile(String(req.user._id));
+        if (!user) return res.status(401).json({ error: 'Account unavailable' });
         res.json({
           valid: true,
-          user: req.user.toJSON(),
-          role: req.user.role,
-          isAnonymous: req.user.toJSON().isAnonymous,
+          user,
+          role: user.role,
+          isAnonymous: user.isAnonymous,
           expiresIn: process.env.JWT_ACCESS_EXPIRES_IN || '1h'
         });
       } catch (error) {
@@ -340,7 +331,7 @@ export function createIdentityRouter({ accounts, auth, validation, jwt }: Identi
     auth.authenticateToken,
     async (req, res) => {
       try {
-        await accounts.revokeTokens(req.user._id);
+        await accounts.revokeTokens(String(req.user._id));
 
         res.json({
           message: 'Logout successful'
@@ -398,7 +389,7 @@ export function createIdentityRouter({ accounts, auth, validation, jwt }: Identi
         }
 
         const user = await accounts.findById(decoded.id);
-        const isSuspended = Boolean(user?.suspendedUntil && user.suspendedUntil > new Date());
+        const isSuspended = Boolean(user?.suspendedUntil && Date.parse(user.suspendedUntil) > Date.now());
         if (!user || !user.isActive || isSuspended) {
           return res.status(401).json({
             error: 'Invalid refresh token'
@@ -460,9 +451,9 @@ export function createIdentityRouter({ accounts, auth, validation, jwt }: Identi
     auth.authenticateToken,
     async (req, res) => {
       try {
-        res.json({
-          user: req.user.toJSON()
-        });
+        const user = await accounts.publicProfile(String(req.user._id));
+        if (!user) return res.status(401).json({ error: 'Account unavailable' });
+        res.json({ user });
       } catch (error) {
         console.error('Get profile error:', error);
         res.status(500).json({
@@ -481,41 +472,19 @@ export function createIdentityRouter({ accounts, auth, validation, jwt }: Identi
       try {
         const { profile, preferences } = req.body;
 
-        if (preferences && typeof preferences === 'object') {
-          if (preferences.anonymousMode === true && req.user.role !== 'patient') {
-            return res.status(403).json({
-              error: 'Only patient accounts can enable anonymous mode'
-            });
-          }
-
-          if (!req.user.preferences) {
-            req.user.preferences = {};
-          }
-
-          for (const field of ALLOWED_PREFERENCE_FIELDS) {
-            if (Object.prototype.hasOwnProperty.call(preferences, field)) {
-              req.user.preferences[field] = preferences[field];
-            }
-          }
+        if (preferences?.anonymousMode === true && req.user.role !== 'patient') {
+          return res.status(403).json({ error: 'Only patient accounts can enable anonymous mode' });
         }
 
-        if (profile && typeof profile === 'object') {
-          if (!req.user.profile) {
-            req.user.profile = {};
-          }
-
-          for (const field of ALLOWED_PROFILE_FIELDS) {
-            if (Object.prototype.hasOwnProperty.call(profile, field)) {
-              req.user.profile[field] = profile[field];
-            }
-          }
-        }
-
-        await req.user.save();
-
+        const user = await accounts.updateProfile(
+          String(req.user._id),
+          pickFields(profile, ALLOWED_PROFILE_FIELDS),
+          pickFields(preferences, ALLOWED_PREFERENCE_FIELDS)
+        );
+        if (!user) return res.status(401).json({ error: 'Account unavailable' });
         res.json({
           message: 'Profile updated successfully',
-          user: req.user.toJSON()
+          user
         });
       } catch (error) {
         console.error('Profile update error:', error);

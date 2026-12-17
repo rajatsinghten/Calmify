@@ -1,6 +1,6 @@
 import jwt from 'jsonwebtoken';
 import type { Socket } from 'socket.io';
-import type { MessagingPersistence, SocketAccount } from '../persistence';
+import type { PresencePort, SocketAccount } from '../persistence';
 
 export interface AuthenticatedSocket extends Socket {
   userId: string;
@@ -12,7 +12,7 @@ export interface AuthenticatedSocket extends Socket {
   messageTimestamps: number[];
 }
 
-export const createSocketAuthenticator = (persistence: Pick<MessagingPersistence, 'findSocketAccount'>) => async (socket: Socket, next: (error?: Error) => void) => {
+export const createSocketAuthenticator = (persistence: PresencePort) => async (socket: Socket, next: (error?: Error) => void) => {
   try {
     const token = socket.handshake.auth && socket.handshake.auth.token;
 
