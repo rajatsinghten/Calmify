@@ -1,10 +1,14 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const { Message, Session, User } = require('../models');
 const { auth } = require('../utils');
 const aiChatbot = require('../utils/aiChatbot');
 const crisisDetection = require('../utils/crisisDetection');
 
 const router = express.Router();
+
+const ALLOWED_ASSESSMENT_TYPES = ['PHQ-9', 'GAD-7'];
+const ALLOWED_ESCALATION_HELPER_TYPES = ['peer', 'counselor'];
 
 // Process patient message and return bot response
 router.post('/message',
@@ -13,13 +17,26 @@ router.post('/message',
     try {
       const { sessionId, message } = req.body;
 
-      if (!message || message.trim().length === 0) {
+      if (!sessionId || typeof sessionId !== 'string' || !mongoose.Types.ObjectId.isValid(sessionId)) {
         return res.status(400).json({
-          error: 'Message is required'
+          error: 'Valid sessionId is required'
         });
       }
 
-      // Get session and verify it's a chatbot session
+      if (typeof message !== 'string') {
+        return res.status(400).json({
+          error: 'Message must be a string'
+        });
+      }
+
+      const trimmedMessage = message.trim();
+      if (trimmedMessage.length < 1 || trimmedMessage.length > 2000) {
+        return res.status(400).json({
+          error: 'Message must be between 1 and 2000 characters'
+        });
+      }
+
+      // Get session and verify it's an open chatbot session
       const session = await Session.findById(sessionId);
       if (!session) {
         return res.status(404).json({
@@ -33,6 +50,12 @@ router.post('/message',
         });
       }
 
+      if (session.status === 'closed') {
+        return res.status(400).json({
+          error: 'Cannot send messages to a closed session'
+        });
+      }
+
       // Verify user is the patient in this session
       if (session.patientId.toString() !== req.user._id.toString()) {
         return res.status(403).json({
@@ -42,9 +65,9 @@ router.post('/message',
 
       // Create patient message
       const patientMessage = new Message({
-        sessionId: sessionId,
+        sessionId,
         senderId: req.user._id,
-        message: message.trim(),
+        message: trimmedMessage,
         senderRole: 'patient',
         messageType: 'text'
       });
@@ -57,8 +80,7 @@ router.post('/message',
         const crisisResult = await crisisDetection.processMessageForCrisis(patientMessage);
         if (crisisResult.alert) {
           crisisAlert = crisisResult.alert;
-          
-          // Flag the message for crisis
+
           await patientMessage.flagForCrisis(
             crisisResult.analysis.severity,
             crisisResult.analysis.keywords.map(k => k.keyword),
@@ -71,13 +93,13 @@ router.post('/message',
 
       // Generate AI response
       const aiResponseData = await aiChatbot.generateAIResponse(
-        patientMessage, 
-        session, 
+        patientMessage,
+        session,
         req.user
       );
 
       const botMessage = new Message({
-        sessionId: sessionId,
+        sessionId,
         senderId: req.user._id, // In production, this would be a bot user ID
         message: aiResponseData.content.text,
         senderRole: 'chatbot',
@@ -116,7 +138,7 @@ router.post('/message',
       console.error('Chatbot message error:', error);
       res.status(500).json({
         error: 'Failed to process message',
-        details: error.message
+        ...(process.env.NODE_ENV === 'development' ? { details: error.message } : {})
       });
     }
   }
@@ -129,20 +151,35 @@ router.post('/assess',
     try {
       const { assessmentType, responses } = req.body;
 
-      if (!assessmentType || !responses) {
+      if (typeof assessmentType !== 'string' || !ALLOWED_ASSESSMENT_TYPES.includes(assessmentType)) {
         return res.status(400).json({
-          error: 'Assessment type and responses are required'
+          error: 'Invalid assessment type. Supported: PHQ-9, GAD-7'
         });
       }
 
-      let score = 0;
-      let severity = 'mild';
+      const expectedLength = assessmentType === 'PHQ-9' ? 9 : 7;
+      if (!Array.isArray(responses) || responses.length !== expectedLength) {
+        return res.status(400).json({
+          error: `${assessmentType} requires exactly ${expectedLength} responses`
+        });
+      }
+
+      const validResponses = responses.every(
+        (value) => Number.isInteger(value) && value >= 0 && value <= 3
+      );
+      if (!validResponses) {
+        return res.status(400).json({
+          error: 'All responses must be integers between 0 and 3'
+        });
+      }
+
+      const score = responses.reduce((sum, response) => sum + response, 0);
+      let severity = 'minimal';
       let recommendations = [];
+      let suicidalIdeationDetected = false;
+      let crisisAlert = null;
 
       if (assessmentType === 'PHQ-9') {
-        // PHQ-9 Depression screening
-        score = responses.reduce((sum, response) => sum + parseInt(response), 0);
-        
         if (score >= 20) {
           severity = 'severe';
           recommendations = [
@@ -179,10 +216,55 @@ router.post('/assess',
             'Stay connected with supportive people'
           ];
         }
-      } else if (assessmentType === 'GAD-7') {
+
+        // Check PHQ-9 Item 9 (thoughts of self-harm / suicide) regardless of total score
+        const item9Score = responses[8];
+        if (item9Score > 0) {
+          suicidalIdeationDetected = true;
+          const crisisSeverity = item9Score >= 2 ? 'critical' : 'high';
+          recommendations = [
+            'You indicated thoughts of self-harm or being better off dead. Please reach out for immediate support: call or text 988 (Suicide & Crisis Lifeline), text HOME to 741741, or call 911 in an emergency.',
+            ...recommendations
+          ];
+
+          try {
+            crisisAlert = await crisisDetection.createCrisisAlert(
+              null,
+              req.user._id,
+              null,
+              {
+                severity: crisisSeverity,
+                keywords: [{ keyword: 'PHQ-9 Item 9 suicidal ideation' }],
+                confidence: item9Score >= 2 ? 0.95 : 0.8
+              }
+            );
+
+            if (typeof crisisDetection.sendEmergencyNotifications === 'function') {
+              await crisisDetection.sendEmergencyNotifications(crisisAlert);
+            }
+            if (crisisSeverity === 'critical' && typeof crisisDetection.createCriticalCounselorRequest === 'function') {
+              await crisisDetection.createCriticalCounselorRequest(crisisAlert);
+            }
+
+            const io = req.app?.get?.('io');
+            if (io) {
+              io.to('crisis_responders').emit('crisis-alert', {
+                alert: {
+                  _id: crisisAlert._id,
+                  severity: crisisAlert.severity,
+                  user: req.user._id,
+                  source: 'chatbot_phq9_item9',
+                  confidence: crisisAlert.triggerContent?.confidence
+                },
+                timestamp: new Date()
+              });
+            }
+          } catch (crisisError) {
+            console.error('Error creating crisis alert for PHQ-9 Item 9:', crisisError);
+          }
+        }
+      } else {
         // GAD-7 Anxiety screening
-        score = responses.reduce((sum, response) => sum + parseInt(response), 0);
-        
         if (score >= 15) {
           severity = 'severe';
           recommendations = [
@@ -212,21 +294,15 @@ router.post('/assess',
             'Stay aware of your stress levels'
           ];
         }
-      } else {
-        return res.status(400).json({
-          error: 'Invalid assessment type. Supported: PHQ-9, GAD-7'
-        });
       }
 
-      // Create assessment record (you might want to store this)
-      const assessment = {
-        userId: req.user._id,
-        type: assessmentType,
-        score,
-        severity,
-        responses,
-        completedAt: new Date()
-      };
+      const completedAt = new Date();
+      let nextSteps = 'Continue monitoring your mental health';
+      if (suicidalIdeationDetected) {
+        nextSteps = 'Please reach out immediately: call or text 988 (Suicide & Crisis Lifeline), text HOME to 741741, or call 911 if you are in immediate danger.';
+      } else if (severity === 'severe' || severity === 'moderate-severe') {
+        nextSteps = 'We recommend immediate professional support';
+      }
 
       res.json({
         assessment: {
@@ -234,17 +310,21 @@ router.post('/assess',
           score,
           severity,
           recommendations,
-          completedAt: assessment.completedAt
+          suicidalIdeationDetected,
+          completedAt
         },
-        nextSteps: severity === 'severe' ? 
-          'We recommend immediate professional support' :
-          'Continue monitoring your mental health'
+        crisisAlert: crisisAlert ? {
+          _id: crisisAlert._id,
+          severity: crisisAlert.severity,
+          hotline: '988'
+        } : (suicidalIdeationDetected ? { severity: 'high', hotline: '988' } : null),
+        nextSteps
       });
     } catch (error) {
       console.error('Assessment error:', error);
       res.status(500).json({
         error: 'Failed to process assessment',
-        details: error.message
+        ...(process.env.NODE_ENV === 'development' ? { details: error.message } : {})
       });
     }
   }
@@ -260,61 +340,61 @@ router.get('/resources',
       const resources = {
         meditation: [
           {
-            title: "5-Minute Breathing Exercise",
-            description: "Simple breathing technique to reduce stress and anxiety",
-            duration: "5 minutes",
-            type: "audio",
-            content: "Focus on your breath. Inhale for 4 counts, hold for 4, exhale for 6. Repeat 10 times.",
-            tags: ["anxiety", "stress", "breathing"]
+            title: '5-Minute Breathing Exercise',
+            description: 'Simple breathing technique to reduce stress and anxiety',
+            duration: '5 minutes',
+            type: 'audio',
+            content: 'Focus on your breath. Inhale for 4 counts, hold for 4, exhale for 6. Repeat 10 times.',
+            tags: ['anxiety', 'stress', 'breathing']
           },
           {
-            title: "Body Scan Relaxation",
-            description: "Progressive muscle relaxation to release tension",
-            duration: "10 minutes",
-            type: "guided",
-            content: "Start at your toes and slowly work up your body, tensing and releasing each muscle group.",
-            tags: ["relaxation", "sleep", "tension"]
+            title: 'Body Scan Relaxation',
+            description: 'Progressive muscle relaxation to release tension',
+            duration: '10 minutes',
+            type: 'guided',
+            content: 'Start at your toes and slowly work up your body, tensing and releasing each muscle group.',
+            tags: ['relaxation', 'sleep', 'tension']
           },
           {
-            title: "Mindful Walking",
-            description: "Combine movement with mindfulness",
-            duration: "15 minutes",
-            type: "activity",
-            content: "Walk slowly and focus on each step, your breathing, and your surroundings.",
-            tags: ["mindfulness", "exercise", "grounding"]
+            title: 'Mindful Walking',
+            description: 'Combine movement with mindfulness',
+            duration: '15 minutes',
+            type: 'activity',
+            content: 'Walk slowly and focus on each step, your breathing, and your surroundings.',
+            tags: ['mindfulness', 'exercise', 'grounding']
           }
         ],
         selfHelp: [
           {
-            title: "Cognitive Behavioral Techniques",
-            description: "Strategies to challenge negative thinking patterns",
-            type: "worksheet",
-            content: "Identify the thought → Examine the evidence → Consider alternatives → Balanced thinking",
-            tags: ["CBT", "thinking", "depression"]
+            title: 'Cognitive Behavioral Techniques',
+            description: 'Strategies to challenge negative thinking patterns',
+            type: 'worksheet',
+            content: 'Identify the thought → Examine the evidence → Consider alternatives → Balanced thinking',
+            tags: ['CBT', 'thinking', 'depression']
           },
           {
-            title: "Gratitude Practice",
-            description: "Daily gratitude exercises to improve mood",
-            type: "journal",
+            title: 'Gratitude Practice',
+            description: 'Daily gratitude exercises to improve mood',
+            type: 'journal',
             content: "Write down 3 things you're grateful for each day. Include why you're grateful for each.",
-            tags: ["gratitude", "mood", "positivity"]
+            tags: ['gratitude', 'mood', 'positivity']
           },
           {
-            title: "Crisis Safety Plan",
-            description: "Step-by-step plan for managing crisis situations",
-            type: "safety",
-            content: "1. Warning signs 2. Coping strategies 3. Support contacts 4. Professional contacts 5. Safe environment",
-            tags: ["crisis", "safety", "emergency"]
+            title: 'Crisis Safety Plan',
+            description: 'Step-by-step plan for managing crisis situations',
+            type: 'safety',
+            content: '1. Warning signs 2. Coping strategies 3. Support contacts 4. Professional contacts 5. Safe environment',
+            tags: ['crisis', 'safety', 'emergency']
           }
         ],
         emergency: [
           {
-            title: "Crisis Hotlines",
-            description: "24/7 support for mental health emergencies",
+            title: 'Crisis Hotlines',
+            description: '24/7 support for mental health emergencies',
             contacts: [
-              { name: "Suicide & Crisis Lifeline", number: "988" },
-              { name: "Crisis Text Line", number: "Text HOME to 741741" },
-              { name: "Emergency Services", number: "911" }
+              { name: 'Suicide & Crisis Lifeline', number: '988' },
+              { name: 'Crisis Text Line', number: 'Text HOME to 741741' },
+              { name: 'Emergency Services', number: '911' }
             ]
           }
         ]
@@ -322,16 +402,17 @@ router.get('/resources',
 
       // Filter by category if specified
       let filteredResources = resources;
-      if (category && resources[category]) {
+      if (typeof category === 'string' && Object.prototype.hasOwnProperty.call(resources, category)) {
         filteredResources = { [category]: resources[category] };
       }
 
       // Filter by mood/tags if specified
-      if (mood) {
+      if (typeof mood === 'string' && mood.trim()) {
+        const normalizedMood = mood.trim().toLowerCase();
         Object.keys(filteredResources).forEach(key => {
           if (key !== 'emergency') {
             filteredResources[key] = filteredResources[key].filter(resource =>
-              resource.tags && resource.tags.includes(mood.toLowerCase())
+              resource.tags && resource.tags.some(t => t.toLowerCase() === normalizedMood)
             );
           }
         });
@@ -340,13 +421,13 @@ router.get('/resources',
       res.json({
         resources: filteredResources,
         categories: Object.keys(resources),
-        availableMoods: ["anxiety", "stress", "depression", "sleep", "crisis"]
+        availableMoods: ['anxiety', 'stress', 'depression', 'sleep', 'crisis']
       });
     } catch (error) {
       console.error('Get resources error:', error);
       res.status(500).json({
         error: 'Failed to get resources',
-        details: error.message
+        ...(process.env.NODE_ENV === 'development' ? { details: error.message } : {})
       });
     }
   }
@@ -359,9 +440,24 @@ router.post('/escalate',
     try {
       const { sessionId, reason, preferredHelperType = 'counselor' } = req.body;
 
-      if (!sessionId) {
+      if (!sessionId || typeof sessionId !== 'string' || !mongoose.Types.ObjectId.isValid(sessionId)) {
         return res.status(400).json({
-          error: 'Session ID is required'
+          error: 'Valid sessionId is required'
+        });
+      }
+
+      if (
+        typeof preferredHelperType !== 'string' ||
+        !ALLOWED_ESCALATION_HELPER_TYPES.includes(preferredHelperType)
+      ) {
+        return res.status(400).json({
+          error: 'Invalid preferredHelperType. Supported: peer, counselor'
+        });
+      }
+
+      if (reason !== undefined && (typeof reason !== 'string' || reason.length > 500)) {
+        return res.status(400).json({
+          error: 'Reason must be a string up to 500 characters'
         });
       }
 
@@ -379,6 +475,16 @@ router.post('/escalate',
         });
       }
 
+      if (session.status === 'closed') {
+        return res.status(400).json({
+          error: 'Cannot escalate a closed session'
+        });
+      }
+
+      const sanitizedReason = typeof reason === 'string' && reason.trim()
+        ? reason.trim()
+        : 'User requested human support';
+
       // Find available human helper
       const availableHelper = await User.findOne({
         role: preferredHelperType,
@@ -387,16 +493,15 @@ router.post('/escalate',
       });
 
       if (availableHelper) {
-        // Direct escalation to available helper
         session.helperId = availableHelper._id;
         session.helperType = preferredHelperType;
         session.status = 'active';
-        session.metadata.escalationReason = reason || 'User requested human support';
+        session.metadata = session.metadata || {};
+        session.metadata.escalationReason = sanitizedReason;
         await session.save();
 
-        // Create system message about escalation
         const systemMessage = new Message({
-          sessionId: sessionId,
+          sessionId,
           senderId: req.user._id,
           message: `Session escalated to ${preferredHelperType}. ${availableHelper.username} will assist you shortly.`,
           senderRole: 'system',
@@ -415,10 +520,10 @@ router.post('/escalate',
           estimatedWaitTime: '1-2 minutes'
         });
       } else {
-        // No helper available, add to queue
         session.helperType = preferredHelperType;
         session.status = 'waiting';
-        session.metadata.escalationReason = reason || 'User requested human support';
+        session.metadata = session.metadata || {};
+        session.metadata.escalationReason = sanitizedReason;
         await session.save();
 
         res.json({
@@ -435,7 +540,7 @@ router.post('/escalate',
       console.error('Escalation error:', error);
       res.status(500).json({
         error: 'Failed to escalate session',
-        details: error.message
+        ...(process.env.NODE_ENV === 'development' ? { details: error.message } : {})
       });
     }
   }

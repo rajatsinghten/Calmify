@@ -12,9 +12,9 @@ const Session = require('../models/Session');
 const SCORING_FACTORS = {
   // Experience and qualifications
   ROLE_PRIORITY: {
-    'counselor': 100,
-    'peer': 50,
-    'admin': 120
+    'counselor': 120,
+    'admin': 90,
+    'peer': 50
   },
   
   // Availability and workload
@@ -88,13 +88,28 @@ async function findBestHelper(patient, sessionRequirements = {}) {
       };
     }
 
+    // Batch-fetch scoring metrics for all available helpers (avoids N+1 queries)
+    const helperStats = await getBatchHelperStats(availableHelpers.map(h => h._id));
+
     // Score each helper
     const scoredHelpers = await Promise.all(
-      availableHelpers.map(helper => scoreHelper(helper, patient, sessionRequirements))
+      availableHelpers.map(helper => scoreHelper(helper, patient, sessionRequirements, helperStats))
     );
 
     // Sort by score (highest first)
     scoredHelpers.sort((a, b) => b.score - a.score);
+
+    // Strip internal/sensitive fields (such as email) from returned helper objects
+    const sanitizeMatchedHelper = (helper) => {
+      if (!helper) return null;
+      const { email, ...safeHelper } = helper;
+      return safeHelper;
+    };
+
+    const sanitizedAlternatives = scoredHelpers.slice(1, 4).map(entry => ({
+      ...entry,
+      helper: sanitizeMatchedHelper(entry.helper)
+    }));
 
     // Get the best match
     const bestMatch = scoredHelpers[0];
@@ -104,17 +119,20 @@ async function findBestHelper(patient, sessionRequirements = {}) {
       return {
         helper: null,
         reason: 'insufficient-match-quality',
-        bestAvailable: bestMatch,
+        bestAvailable: {
+          ...bestMatch,
+          helper: sanitizeMatchedHelper(bestMatch.helper)
+        },
         waitingQueuePosition: await getQueuePosition(severity, helperType),
         estimatedWaitTime: await estimateWaitTime(severity, helperType)
       };
     }
 
     return {
-      helper: bestMatch.helper,
+      helper: sanitizeMatchedHelper(bestMatch.helper),
       matchScore: bestMatch.score,
       matchReasons: bestMatch.reasons,
-      alternativeHelpers: scoredHelpers.slice(1, 4), // Top 3 alternatives
+      alternativeHelpers: sanitizedAlternatives, // Top 3 alternatives
       matchingDetails: bestMatch.details
     };
 
@@ -151,25 +169,45 @@ function buildHelperCriteria(helperType, severity, urgency) {
 }
 
 /**
- * Gets available helpers based on criteria
+ * Gets available helpers based on criteria using batch workload aggregation
  */
 async function getAvailableHelpers(criteria) {
   try {
     const helpers = await User.find(criteria)
-      .select('username email role profile preferences lastActive isOnline createdAt')
+      .select('username role profile preferences lastActive isOnline createdAt')
       .lean();
+
+    if (helpers.length === 0) {
+      return [];
+    }
+
+    const helperIds = helpers.map(h => h._id);
+    const workloadRows = await Session.aggregate([
+      {
+        $match: {
+          helperId: { $in: helperIds },
+          status: { $in: ['active', 'waiting', 'escalated'] }
+        }
+      },
+      {
+        $group: {
+          _id: '$helperId',
+          count: { $sum: 1 }
+        }
+      }
+    ]);
+
+    const workloadMap = new Map(
+      workloadRows.map(row => [row._id.toString(), row.count])
+    );
 
     // Filter out helpers who are at capacity
     const helpersWithCapacity = [];
-    
-    for (const helper of helpers) {
-      const currentSessions = await Session.countDocuments({
-        helperId: helper._id,
-        status: { $in: ['active', 'waiting'] }
-      });
 
+    for (const helper of helpers) {
+      const currentSessions = workloadMap.get(helper._id.toString()) || 0;
       const maxSessions = getMaxSessionsForHelper(helper);
-      
+
       if (currentSessions < maxSessions) {
         helpersWithCapacity.push({
           ...helper,
@@ -185,6 +223,89 @@ async function getAvailableHelpers(criteria) {
     console.error('Error getting available helpers:', error);
     return [];
   }
+}
+
+/**
+ * Batch-fetches rating, response time, and crisis experience metrics for helpers
+ */
+async function getBatchHelperStats(helperIds) {
+  const ratings = new Map();
+  const responseTimes = new Map();
+  const crisisCounts = new Map();
+
+  if (!Array.isArray(helperIds) || helperIds.length === 0) {
+    return { ratings, responseTimes, crisisCounts };
+  }
+
+  try {
+    const [ratingRows, responseRows, crisisRows] = await Promise.all([
+      Session.aggregate([
+        {
+          $match: {
+            helperId: { $in: helperIds },
+            rating: { $exists: true, $ne: null }
+          }
+        },
+        {
+          $group: {
+            _id: '$helperId',
+            averageRating: { $avg: '$rating' },
+            totalRatings: { $sum: 1 }
+          }
+        }
+      ]),
+      Session.aggregate([
+        {
+          $match: {
+            helperId: { $in: helperIds },
+            startedAt: { $exists: true, $ne: null },
+            createdAt: { $exists: true, $ne: null }
+          }
+        },
+        { $sort: { createdAt: -1 } },
+        {
+          $group: {
+            _id: '$helperId',
+            sessions: { $push: { createdAt: '$createdAt', startedAt: '$startedAt' } }
+          }
+        },
+        {
+          $project: {
+            recentSessions: { $slice: ['$sessions', 10] }
+          }
+        }
+      ]),
+      Session.aggregate([
+        {
+          $match: {
+            helperId: { $in: helperIds },
+            severity: { $in: ['severe', 'critical'] },
+            status: 'closed'
+          }
+        },
+        {
+          $group: {
+            _id: '$helperId',
+            count: { $sum: 1 }
+          }
+        }
+      ])
+    ]);
+
+    ratingRows.forEach(row => {
+      if (row._id) ratings.set(row._id.toString(), row);
+    });
+    responseRows.forEach(row => {
+      if (row._id) responseTimes.set(row._id.toString(), row.recentSessions || []);
+    });
+    crisisRows.forEach(row => {
+      if (row._id) crisisCounts.set(row._id.toString(), row.count || 0);
+    });
+  } catch (error) {
+    console.error('Error batch-fetching helper stats:', error);
+  }
+
+  return { ratings, responseTimes, crisisCounts };
 }
 
 /**
@@ -220,7 +341,7 @@ function getMaxSessionsForHelper(helper) {
 /**
  * Scores a helper for patient matching
  */
-async function scoreHelper(helper, patient, requirements) {
+async function scoreHelper(helper, patient, requirements, helperStats = null) {
   let score = 0;
   const reasons = [];
   const details = {};
@@ -262,27 +383,27 @@ async function scoreHelper(helper, patient, requirements) {
   }
 
   // Previous helper bonus
-  if (requirements.previousHelperId && helper._id.toString() === requirements.previousHelperId) {
+  if (requirements.previousHelperId && helper._id.toString() === requirements.previousHelperId.toString()) {
     score += SCORING_FACTORS.PREVIOUS_HELPER_BONUS;
     reasons.push(`Previous helper: +${SCORING_FACTORS.PREVIOUS_HELPER_BONUS}`);
   }
 
   // Helper rating and experience
-  const ratingScore = await calculateRatingScore(helper);
+  const ratingScore = await calculateRatingScore(helper, helperStats);
   score += ratingScore;
   if (ratingScore > 0) {
     reasons.push(`Helper rating: +${ratingScore}`);
   }
 
   // Response time
-  const responseTimeScore = await calculateResponseTimeScore(helper);
+  const responseTimeScore = await calculateResponseTimeScore(helper, helperStats);
   score += responseTimeScore;
   if (responseTimeScore > 0) {
     reasons.push(`Response time: +${responseTimeScore}`);
   }
 
   // Crisis handling experience
-  const crisisScore = await calculateCrisisExperience(helper, requirements.severity);
+  const crisisScore = await calculateCrisisExperience(helper, requirements.severity, helperStats);
   score += crisisScore;
   if (crisisScore > 0) {
     reasons.push(`Crisis experience: +${crisisScore}`);
@@ -348,33 +469,38 @@ async function calculateSpecializationScore(helper, requestedSpecialization) {
 /**
  * Calculates helper rating score
  */
-async function calculateRatingScore(helper) {
+async function calculateRatingScore(helper, helperStats = null) {
   try {
-    const ratingStats = await Session.aggregate([
-      {
-        $match: {
-          helperId: helper._id,
-          rating: { $exists: true, $ne: null }
-        }
-      },
-      {
-        $group: {
-          _id: null,
-          averageRating: { $avg: '$rating' },
-          totalRatings: { $sum: 1 }
-        }
-      }
-    ]);
+    let ratingRow = helperStats?.ratings?.get(helper._id.toString());
 
-    if (ratingStats.length === 0) {
+    if (!helperStats) {
+      const ratingStats = await Session.aggregate([
+        {
+          $match: {
+            helperId: helper._id,
+            rating: { $exists: true, $ne: null }
+          }
+        },
+        {
+          $group: {
+            _id: null,
+            averageRating: { $avg: '$rating' },
+            totalRatings: { $sum: 1 }
+          }
+        }
+      ]);
+      ratingRow = ratingStats[0];
+    }
+
+    if (!ratingRow) {
       return 0; // No ratings yet
     }
 
-    const { averageRating, totalRatings } = ratingStats[0];
-    
+    const { averageRating, totalRatings } = ratingRow;
+
     // Base score from rating (0-5 scale converted to points)
     let ratingScore = (averageRating / 5) * SCORING_FACTORS.RATING_WEIGHT;
-    
+
     // Confidence bonus for more ratings
     const confidenceMultiplier = Math.min(1, totalRatings / 10);
     ratingScore *= confidenceMultiplier;
@@ -389,19 +515,23 @@ async function calculateRatingScore(helper) {
 /**
  * Calculates response time score
  */
-async function calculateResponseTimeScore(helper) {
+async function calculateResponseTimeScore(helper, helperStats = null) {
   try {
-    // Calculate average response time from last 10 sessions
-    const recentSessions = await Session.find({
-      helperId: helper._id,
-      startedAt: { $exists: true },
-      createdAt: { $exists: true }
-    })
-    .sort({ createdAt: -1 })
-    .limit(10)
-    .select('createdAt startedAt');
+    let recentSessions = helperStats?.responseTimes?.get(helper._id.toString());
 
-    if (recentSessions.length === 0) {
+    if (!helperStats) {
+      // Calculate average response time from last 10 sessions
+      recentSessions = await Session.find({
+        helperId: helper._id,
+        startedAt: { $exists: true },
+        createdAt: { $exists: true }
+      })
+      .sort({ createdAt: -1 })
+      .limit(10)
+      .select('createdAt startedAt');
+    }
+
+    if (!recentSessions || recentSessions.length === 0) {
       return 0;
     }
 
@@ -436,16 +566,18 @@ async function calculateResponseTimeScore(helper) {
 /**
  * Calculates crisis handling experience score
  */
-async function calculateCrisisExperience(helper, sessionSeverity) {
+async function calculateCrisisExperience(helper, sessionSeverity, helperStats = null) {
   try {
-    const crisisSessionsCount = await Session.countDocuments({
-      helperId: helper._id,
-      severity: { $in: ['severe', 'critical'] },
-      status: 'closed'
-    });
+    const crisisSessionsCount = helperStats
+      ? (helperStats.crisisCounts.get(helper._id.toString()) || 0)
+      : await Session.countDocuments({
+          helperId: helper._id,
+          severity: { $in: ['severe', 'critical'] },
+          status: 'closed'
+        });
 
     let crisisScore = 0;
-    
+
     if (sessionSeverity === 'critical' || sessionSeverity === 'severe') {
       // High priority for crisis experience in severe cases
       crisisScore = Math.min(crisisSessionsCount * 10, SCORING_FACTORS.CRISIS_EXPERIENCE_WEIGHT);
@@ -564,9 +696,10 @@ async function rematchSession(sessionId, reason = 'helper-unavailable') {
       throw new Error('Session not eligible for rematching');
     }
 
-    // Clear current helper
+    // Clear current helper assignment and offer to best matched candidate without locking out queue acceptance
     session.helperId = null;
     session.metadata = session.metadata || {};
+    session.metadata.offeredHelperId = null;
     session.metadata.rematchReason = reason;
     session.metadata.rematchAttempts = (session.metadata.rematchAttempts || 0) + 1;
 
@@ -579,7 +712,8 @@ async function rematchSession(sessionId, reason = 'helper-unavailable') {
     });
 
     if (matchResult.helper) {
-      session.helperId = matchResult.helper._id;
+      session.metadata.offeredHelperId = matchResult.helper._id;
+      session.metadata.offeredAt = new Date();
       session.metadata.matchScore = matchResult.matchScore;
       session.metadata.matchReasons = matchResult.matchReasons;
     }

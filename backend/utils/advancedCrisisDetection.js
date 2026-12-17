@@ -3,8 +3,6 @@
  * Comprehensive crisis detection with enhanced keyword analysis and severity scoring
  */
 
-const mongoose = require('mongoose');
-
 /**
  * Enhanced crisis keywords categorized by type and severity
  */
@@ -21,14 +19,14 @@ const CRISIS_KEYWORDS = {
       'want to die', 'suicide', 'suicidal thoughts', 'take my own life',
       'better off dead', 'end it all', 'not worth living', 'thinking about dying',
       'want to disappear forever', 'life has no meaning', 'tired of living',
-      'wish I was dead', 'everyone would be better without me', 'planning to die',
+      'wish i was dead', 'everyone would be better without me', 'planning to die',
       'considering suicide', 'contemplating death', 'researching methods'
     ],
     medium: [
       'sometimes think about death', 'wonder what dying feels like',
       'life is hard', 'feeling hopeless', 'don\'t want to be here',
       'questioning my existence', 'feeling worthless', 'death thoughts',
-      'passive suicidal ideation', 'wish I could just disappear'
+      'passive suicidal ideation', 'wish i could just disappear'
     ]
   },
   selfHarm: {
@@ -42,7 +40,7 @@ const CRISIS_KEYWORDS = {
     high: [
       'cut myself', 'hurt myself', 'self harm', 'self-harm', 'cutting',
       'burning myself', 'hitting myself', 'punching walls', 'deserve pain',
-      'need to feel pain', 'self-injury', 'scratching until I bleed',
+      'need to feel pain', 'self-injury', 'scratching until i bleed',
       'biting myself', 'pulling my hair out', 'razor blade', 'fresh cuts'
     ],
     medium: [
@@ -84,7 +82,7 @@ const CRISIS_KEYWORDS = {
       'when everyone sleeps', 'before dawn', 'this evening'
     ],
     medium: [
-      'soon', 'sometime', 'eventually', 'when I\'m ready', 'maybe tomorrow',
+      'soon', 'sometime', 'eventually', 'when i\'m ready', 'maybe tomorrow',
       'next week', 'in the future', 'one day'
     ]
   },
@@ -165,115 +163,214 @@ const SEVERITY_WEIGHTS = {
   selfHarm: { critical: 0.9, high: 0.7, medium: 0.4 },
   violence: { critical: 1.0, high: 0.8, medium: 0.5 },
   immediacy: { critical: 1.2, high: 0.9, medium: 0.3 },
-  hopelessness: { critical: 0.8, high: 0.6, medium: 0.3 },
+  hopelessness: { critical: 0.8, high: 0.6, medium: 0.25 },
   substance: { critical: 0.9, high: 0.7, medium: 0.4 },
   isolation: { critical: 0.6, high: 0.4, medium: 0.2 },
   methods: { critical: 1.1, high: 0.8, medium: 0.3 }
 };
 
 /**
+ * Primary crisis categories (immediacy/generic mood words alone cannot trigger a crisis without these)
+ */
+const PRIMARY_CRISIS_CATEGORIES = ['suicide', 'selfHarm', 'violence', 'substance', 'methods'];
+
+/**
+ * Generic single words that should not trigger standalone non-minimal crisis levels
+ */
+const GENERIC_STANDALONE_WORDS = new Set([
+  'sad', 'today', 'tonight', 'soon', 'sometime', 'eventually',
+  'empty', 'lonely', 'struggling', 'discouraged', 'pointless',
+  'give up', 'cutting'
+]);
+
+/**
  * Context modifiers that increase or decrease crisis score
  */
 const CONTEXT_MODIFIERS = {
-  negation: ['not', 'never', 'don\'t', 'won\'t', 'can\'t', 'wouldn\'t'],
+  negation: ['not', 'never', 'don\'t', 'do not', 'won\'t', 'will not', 'can\'t', 'cannot', 'wouldn\'t', 'no'],
   intensifiers: ['really', 'very', 'extremely', 'totally', 'completely', 'absolutely'],
-  timeframes: ['now', 'today', 'tonight', 'soon', 'later', 'eventually'],
   certainty: ['will', 'going to', 'planning', 'ready', 'decided', 'determined']
+};
+
+const normalizeText = (rawText) => {
+  return rawText
+    .normalize('NFKC')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u00AD]/g, '')
+    .replace(/[\u2018\u2019\u201A\u201B]/g, '\'')
+    .replace(/[\u201C\u201D]/g, '"')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+};
+
+const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const buildBoundaryRegex = (phrase) => {
+  const parts = phrase.trim().split(/\s+/).map(escapeRegex);
+  const joined = parts.join('[\\s\\-_]+');
+  return new RegExp(`(?:^|[^a-z0-9'])(${joined})(?:$|[^a-z0-9'])`, 'i');
+};
+
+// Precompile keyword matchers once at module load
+const COMPILED_MATCHERS = {};
+Object.keys(CRISIS_KEYWORDS).forEach(category => {
+  COMPILED_MATCHERS[category] = {};
+  Object.keys(CRISIS_KEYWORDS[category]).forEach(severity => {
+    COMPILED_MATCHERS[category][severity] = CRISIS_KEYWORDS[category][severity].map(keyword => ({
+      keyword,
+      regex: buildBoundaryRegex(keyword),
+      isGeneric: GENERIC_STANDALONE_WORDS.has(keyword.toLowerCase())
+    }));
+  });
+});
+
+const MODIFIER_WORD_REGEXES = {
+  negation: CONTEXT_MODIFIERS.negation.map(w => buildBoundaryRegex(w)),
+  intensifiers: CONTEXT_MODIFIERS.intensifiers.map(w => buildBoundaryRegex(w)),
+  certainty: CONTEXT_MODIFIERS.certainty.map(w => buildBoundaryRegex(w))
+};
+
+const getImmediatePrecedingWords = (text, matchStart, wordCount = 3) => {
+  const prefix = text.slice(Math.max(0, matchStart - 40), matchStart).trim();
+  if (!prefix) return '';
+  const tokens = prefix.split(/\s+/);
+  return tokens.slice(-wordCount).join(' ');
+};
+
+const createEmptyCategoryScores = () => {
+  const scores = {};
+  Object.keys(CRISIS_KEYWORDS).forEach(category => {
+    scores[category] = { score: 0, matches: [] };
+  });
+  return scores;
 };
 
 /**
  * Advanced crisis analysis function
  */
 const analyzeAdvancedCrisis = (messageText, userHistory = {}) => {
-  const text = messageText.toLowerCase();
-  const words = text.split(/\s+/);
-  
-  let totalScore = 0;
-  let matchedKeywords = [];
-  let categoryScores = {};
-  let contextFactors = {};
-  
-  // Initialize category scores
-  Object.keys(CRISIS_KEYWORDS).forEach(category => {
-    categoryScores[category] = { score: 0, matches: [] };
-  });
-  
-  // Analyze each category
-  Object.keys(CRISIS_KEYWORDS).forEach(category => {
-    Object.keys(CRISIS_KEYWORDS[category]).forEach(severity => {
-      CRISIS_KEYWORDS[category][severity].forEach(keyword => {
-        if (text.includes(keyword.toLowerCase())) {
-          const weight = SEVERITY_WEIGHTS[category][severity];
-          const keywordScore = weight * 10; // Base score of 10 per keyword
-          
-          // Check for context modifiers
-          const keywordIndex = text.indexOf(keyword.toLowerCase());
-          const surroundingText = text.substring(
-            Math.max(0, keywordIndex - 50),
-            Math.min(text.length, keywordIndex + keyword.length + 50)
-          );
-          
-          let contextMultiplier = 1;
-          
-          // Check for negation (reduces score)
-          if (CONTEXT_MODIFIERS.negation.some(neg => 
-            surroundingText.includes(neg + ' ' + keyword.toLowerCase()) ||
-            surroundingText.includes(neg + ' ' + keyword.toLowerCase().split(' ')[0])
-          )) {
-            contextMultiplier *= 0.3;
-            contextFactors.negation = true;
-          }
-          
-          // Check for intensifiers (increases score)
-          if (CONTEXT_MODIFIERS.intensifiers.some(int => 
-            surroundingText.includes(int + ' ' + keyword.toLowerCase()) ||
-            surroundingText.includes(int)
-          )) {
-            contextMultiplier *= 1.5;
-            contextFactors.intensified = true;
-          }
-          
-          // Check for certainty indicators (increases score)
-          if (CONTEXT_MODIFIERS.certainty.some(cert => 
-            surroundingText.includes(cert)
-          )) {
-            contextMultiplier *= 1.3;
-            contextFactors.certainty = true;
-          }
-          
-          const finalScore = keywordScore * contextMultiplier;
-          
-          categoryScores[category].score += finalScore;
-          categoryScores[category].matches.push({
-            keyword,
-            severity,
-            score: finalScore,
-            context: surroundingText
-          });
-          
-          matchedKeywords.push({
-            keyword,
-            category,
-            severity,
-            score: finalScore,
-            contextMultiplier
-          });
-          
-          totalScore += finalScore;
+  const safeHistory = (userHistory && typeof userHistory === 'object') ? userHistory : {};
+  const categoryScores = createEmptyCategoryScores();
+
+  if (typeof messageText !== 'string') {
+    const riskFactors = calculateRiskFactors(categoryScores, safeHistory);
+    return {
+      totalScore: 0,
+      riskLevel: 'minimal',
+      categoryScores,
+      matchedKeywords: [],
+      riskFactors,
+      contextFactors: {},
+      recommendations: generateCrisisRecommendations('minimal', categoryScores),
+      requiresImmediate: false,
+      confidence: 0
+    };
+  }
+
+  const text = normalizeText(messageText);
+  if (!text) {
+    const riskFactors = calculateRiskFactors(categoryScores, safeHistory);
+    return {
+      totalScore: 0,
+      riskLevel: 'minimal',
+      categoryScores,
+      matchedKeywords: [],
+      riskFactors,
+      contextFactors: {},
+      recommendations: generateCrisisRecommendations('minimal', categoryScores),
+      requiresImmediate: false,
+      confidence: 0
+    };
+  }
+
+  const matchedKeywords = [];
+  const contextFactors = {};
+  let hasNonGenericMatch = false;
+
+  // Analyze each category with word-boundary matching
+  Object.keys(COMPILED_MATCHERS).forEach(category => {
+    Object.keys(COMPILED_MATCHERS[category]).forEach(severity => {
+      COMPILED_MATCHERS[category][severity].forEach(({ keyword, regex, isGeneric }) => {
+        const match = regex.exec(text);
+        if (!match) return;
+
+        const matchStart = match.index + (match[0].length - match[1].length - (match[0].endsWith(match[1]) ? 0 : 1));
+        const precedingWindow = getImmediatePrecedingWords(text, Math.max(0, matchStart), 3);
+
+        const weight = SEVERITY_WEIGHTS[category][severity];
+        const keywordScore = weight * 10;
+
+        let contextMultiplier = 1;
+
+        // Check negation only in the tight preceding window (1-3 words directly before the match)
+        if (precedingWindow && MODIFIER_WORD_REGEXES.negation.some(negRx => negRx.test(precedingWindow))) {
+          contextMultiplier *= 0.3;
+          contextFactors.negation = true;
         }
+
+        // Check intensifiers/certainty in the tight preceding window (up to 4 words before match)
+        const tightContextWindow = getImmediatePrecedingWords(text, Math.max(0, matchStart), 4);
+        if (tightContextWindow && MODIFIER_WORD_REGEXES.intensifiers.some(intRx => intRx.test(tightContextWindow))) {
+          contextMultiplier *= 1.5;
+          contextFactors.intensified = true;
+        }
+
+        if (tightContextWindow && MODIFIER_WORD_REGEXES.certainty.some(certRx => certRx.test(tightContextWindow))) {
+          contextMultiplier *= 1.3;
+          contextFactors.certainty = true;
+        }
+
+        const finalScore = keywordScore * contextMultiplier;
+        if (!isGeneric) {
+          hasNonGenericMatch = true;
+        }
+
+        categoryScores[category].score += finalScore;
+        categoryScores[category].matches.push({
+          keyword,
+          severity,
+          score: finalScore,
+          isGeneric
+        });
+
+        matchedKeywords.push({
+          keyword,
+          category,
+          severity,
+          score: finalScore,
+          contextMultiplier,
+          isGeneric
+        });
       });
     });
   });
-  
+
+  // Determine whether any primary crisis category matched
+  const hasPrimaryCrisisIndicator = PRIMARY_CRISIS_CATEGORIES.some(cat => categoryScores[cat].score > 0);
+
+  // Immediacy is a temporal modifier: only add it to totalScore when a primary crisis indicator is present
+  let totalScore = 0;
+  Object.entries(categoryScores).forEach(([category, entry]) => {
+    if (category === 'immediacy' && !hasPrimaryCrisisIndicator) {
+      return;
+    }
+    totalScore += entry.score;
+  });
+
+  // If only generic single words matched without primary crisis indicators, cap below minimal threshold
+  if (!hasPrimaryCrisisIndicator && !hasNonGenericMatch) {
+    totalScore = Math.min(totalScore, 2.5);
+  }
+
   // Calculate combined risk factors
-  const riskFactors = calculateRiskFactors(categoryScores, userHistory);
-  
+  const riskFactors = calculateRiskFactors(categoryScores, safeHistory);
+
   // Determine overall risk level
-  const riskLevel = determineRiskLevel(totalScore, categoryScores, riskFactors);
-  
+  const riskLevel = determineRiskLevel(totalScore, categoryScores, riskFactors, hasPrimaryCrisisIndicator);
+
   // Generate crisis response recommendations
   const recommendations = generateCrisisRecommendations(riskLevel, categoryScores);
-  
+
   return {
     totalScore: Math.round(totalScore * 100) / 100,
     riskLevel,
@@ -283,18 +380,20 @@ const analyzeAdvancedCrisis = (messageText, userHistory = {}) => {
     contextFactors,
     recommendations,
     requiresImmediate: riskLevel === 'critical' || riskLevel === 'high',
-    confidence: Math.min(totalScore / 50, 1) // Normalize confidence to 0-1
+    confidence: Math.round(Math.min(totalScore / 50, 1) * 1000) / 1000
   };
 };
 
 /**
  * Calculate additional risk factors
  */
-const calculateRiskFactors = (categoryScores, userHistory) => {
+const calculateRiskFactors = (categoryScores, userHistory = {}) => {
+  const safeHistory = userHistory || {};
   const factors = {};
   
-  // Multiple category involvement
-  const activeCategories = Object.values(categoryScores).filter(cat => cat.score > 0).length;
+  // Multiple category involvement (exclude standalone immediacy if no primary crisis)
+  const activeCategories = Object.entries(categoryScores)
+    .filter(([cat, data]) => cat !== 'immediacy' && data.score > 0).length;
   factors.multipleConcerns = activeCategories >= 3;
   
   // Specific high-risk combinations
@@ -304,9 +403,9 @@ const calculateRiskFactors = (categoryScores, userHistory) => {
   factors.substanceWithSuicide = categoryScores.substance.score > 0 && categoryScores.suicide.score > 0;
   
   // Historical factors
-  factors.previousCrisis = userHistory.previousCrisisEvents > 0;
-  factors.recentAssessment = userHistory.lastAssessmentScore > 15; // High PHQ-9/GAD-7
-  factors.escalatingPattern = userHistory.crisisFrequency === 'increasing';
+  factors.previousCrisis = (safeHistory.previousCrisisEvents || 0) > 0;
+  factors.recentAssessment = (safeHistory.lastAssessmentScore || 0) > 15; // High PHQ-9/GAD-7
+  factors.escalatingPattern = safeHistory.crisisFrequency === 'increasing';
   
   return factors;
 };
@@ -314,7 +413,7 @@ const calculateRiskFactors = (categoryScores, userHistory) => {
 /**
  * Determine overall risk level
  */
-const determineRiskLevel = (totalScore, categoryScores, riskFactors) => {
+const determineRiskLevel = (totalScore, categoryScores, riskFactors, hasPrimaryCrisisIndicator = true) => {
   // Critical level indicators
   if (totalScore >= 30 || 
       categoryScores.suicide.score >= 15 ||
@@ -343,8 +442,8 @@ const determineRiskLevel = (totalScore, categoryScores, riskFactors) => {
     return 'medium';
   }
   
-  // Low level
-  if (totalScore >= 3) {
+  // Low level (only if score >= 3 and not merely an isolated temporal/generic word)
+  if (totalScore >= 3 && (hasPrimaryCrisisIndicator || categoryScores.hopelessness.score >= 5)) {
     return 'low';
   }
   
@@ -415,15 +514,15 @@ const generateCrisisRecommendations = (riskLevel, categoryScores) => {
   }
   
   // Category-specific recommendations
-  if (categoryScores.substance.score > 0) {
+  if (categoryScores.substance?.score > 0) {
     recommendations.longTerm.push('Substance abuse counseling referral');
   }
   
-  if (categoryScores.isolation.score > 0) {
+  if (categoryScores.isolation?.score > 0) {
     recommendations.shortTerm.push('Social connection building activities');
   }
   
-  if (categoryScores.violence.score > 0) {
+  if (categoryScores.violence?.score > 0) {
     recommendations.immediate.push('Anger management resources');
     recommendations.shortTerm.push('Conflict resolution training');
   }
@@ -434,27 +533,29 @@ const generateCrisisRecommendations = (riskLevel, categoryScores) => {
 /**
  * Session priority escalation based on crisis level
  */
-const calculateSessionPriority = (crisisAnalysis, userProfile) => {
+const calculateSessionPriority = (crisisAnalysis, userProfile = {}) => {
+  const safeAnalysis = crisisAnalysis || { riskLevel: 'minimal', riskFactors: {} };
+  const safeProfile = userProfile || {};
   const baseScore = {
     critical: 100,
     high: 80,
     medium: 60,
     low: 40,
     minimal: 20
-  }[crisisAnalysis.riskLevel];
+  }[safeAnalysis.riskLevel] || 20;
   
   let priorityScore = baseScore;
   
   // Modifiers based on user profile
-  if (userProfile.isMinor) priorityScore += 20;
-  if (userProfile.hasHistory) priorityScore += 10;
-  if (userProfile.previousAttempts) priorityScore += 25;
-  if (userProfile.isIsolated) priorityScore += 15;
+  if (safeProfile.isMinor) priorityScore += 20;
+  if (safeProfile.hasHistory) priorityScore += 10;
+  if (safeProfile.previousAttempts) priorityScore += 25;
+  if (safeProfile.isIsolated) priorityScore += 15;
   
   // Risk factor modifiers
-  if (crisisAnalysis.riskFactors.suicideWithMethod) priorityScore += 30;
-  if (crisisAnalysis.riskFactors.suicideWithImmediacy) priorityScore += 25;
-  if (crisisAnalysis.riskFactors.violenceWithImmediacy) priorityScore += 30;
+  if (safeAnalysis.riskFactors?.suicideWithMethod) priorityScore += 30;
+  if (safeAnalysis.riskFactors?.suicideWithImmediacy) priorityScore += 25;
+  if (safeAnalysis.riskFactors?.violenceWithImmediacy) priorityScore += 30;
   
   return {
     score: Math.min(priorityScore, 100),

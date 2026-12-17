@@ -1,48 +1,59 @@
+const crypto = require('crypto');
 const express = require('express');
 const { User } = require('../models');
 const { jwt, auth, validation } = require('../utils');
 
 const router = express.Router();
 
-// Register new user with role validation
-router.post('/register', 
+const devErrorDetails = (error) => (
+  process.env.NODE_ENV === 'development' ? error.message : undefined
+);
+
+const hashRefreshToken = (token) => (
+  crypto.createHash('sha256').update(token).digest('hex')
+);
+
+const ALLOWED_PROFILE_FIELDS = ['firstName', 'lastName', 'age', 'bio', 'avatar'];
+const ALLOWED_PREFERENCE_FIELDS = ['crisisAlerts', 'emailNotifications', 'anonymousMode'];
+
+// Register new patient user
+router.post('/register',
   validation.validate(validation.validateRegistration),
   async (req, res) => {
     try {
-      const { username, email, password, role = 'patient' } = req.body;
+      const { username, email, password, role } = req.body;
 
-      // Role validation - only allow certain roles for self-registration
-      const allowedRoles = ['patient', 'peer'];
-      if (!allowedRoles.includes(role)) {
+      // Restrict self-registration to patient role only
+      if (role !== undefined && role !== 'patient') {
         return res.status(400).json({
-          error: 'Invalid role. Only patient and peer roles are allowed for registration'
+          error: 'Self-registration is only permitted for patient accounts'
         });
       }
 
       // Check if user already exists
-      const existingUser = await User.findOne({ 
-        $or: [{ email }, { username }] 
+      const existingUser = await User.findOne({
+        $or: [{ email }, { username }]
       });
 
       if (existingUser) {
         return res.status(400).json({
-          error: 'User with this email or username already exists'
+          error: 'An account with this email or username already exists'
         });
       }
 
-      // Create new user
+      // Create new patient user
       const user = new User({
         username,
         email,
         password,
-        role
+        role: 'patient'
       });
 
-      await user.save();
-
-      // Generate JWT tokens
       const token = jwt.generateAccessToken(user);
       const refreshToken = jwt.generateRefreshToken(user);
+      user.refreshTokenHash = hashRefreshToken(refreshToken);
+
+      await user.save();
 
       res.status(201).json({
         message: 'User registered successfully',
@@ -55,23 +66,23 @@ router.post('/register',
       console.error('Registration error:', error);
       res.status(500).json({
         error: 'Registration failed',
-        details: error.message
+        details: devErrorDetails(error)
       });
     }
   }
 );
 
 // Admin registration endpoint (only accessible by existing admins)
-router.post('/register-admin', 
+router.post('/register-admin',
   auth.authenticateToken,
-  auth.requireRole(['admin']),
-  validation.validate(validation.validateRegistration),
+  auth.requireAdmin,
+  validation.validate(validation.validateAdminRegistration),
   async (req, res) => {
     try {
-      const { 
-        username, 
-        email, 
-        password, 
+      const {
+        username,
+        email,
+        password,
         role = 'admin',
         profile = {},
         preferences = {}
@@ -87,8 +98,8 @@ router.post('/register-admin',
       }
 
       // Check if user already exists
-      const existingUser = await User.findOne({ 
-        $or: [{ email }, { username }] 
+      const existingUser = await User.findOne({
+        $or: [{ email }, { username }]
       });
 
       if (existingUser) {
@@ -99,7 +110,7 @@ router.post('/register-admin',
       }
 
       // Create new admin/counselor user with extended profile
-      const userData = {
+      const user = new User({
         username,
         email,
         password,
@@ -116,14 +127,13 @@ router.post('/register-admin',
           anonymousMode: false // Admins/counselors can't be anonymous
         },
         isActive: true
-      };
+      });
 
-      const user = new User(userData);
-      await user.save();
-
-      // Generate JWT tokens
       const token = jwt.generateAccessToken(user);
       const refreshToken = jwt.generateRefreshToken(user);
+      user.refreshTokenHash = hashRefreshToken(refreshToken);
+
+      await user.save();
 
       res.status(201).json({
         success: true,
@@ -142,7 +152,7 @@ router.post('/register-admin',
       res.status(500).json({
         success: false,
         error: 'Admin registration failed',
-        details: error.message
+        details: devErrorDetails(error)
       });
     }
   }
@@ -163,14 +173,7 @@ router.post('/login',
         });
       }
 
-      // Check if account is active
-      if (!user.isActive) {
-        return res.status(401).json({
-          error: 'Account is suspended or inactive'
-        });
-      }
-
-      // Verify password
+      // Verify password before checking account status to avoid status enumeration
       const isPasswordValid = await user.comparePassword(password);
       if (!isPasswordValid) {
         return res.status(401).json({
@@ -178,14 +181,22 @@ router.post('/login',
         });
       }
 
-      // Update last active and online status
-      await user.updateLastActive();
-      user.isOnline = true;
-      await user.save();
+      // Check account status uniformly after password verification
+      const isSuspended = Boolean(user.suspendedUntil && user.suspendedUntil > new Date());
+      if (!user.isActive || isSuspended) {
+        return res.status(401).json({
+          error: 'Invalid email or password'
+        });
+      }
 
-      // Generate JWT tokens
+      // Generate JWT tokens and persist refresh token hash
       const token = jwt.generateAccessToken(user);
       const refreshToken = jwt.generateRefreshToken(user);
+
+      user.lastActive = new Date();
+      user.isOnline = true;
+      user.refreshTokenHash = hashRefreshToken(refreshToken);
+      await user.save();
 
       res.json({
         message: 'Login successful',
@@ -198,7 +209,7 @@ router.post('/login',
       console.error('Login error:', error);
       res.status(500).json({
         error: 'Login failed',
-        details: error.message
+        details: devErrorDetails(error)
       });
     }
   }
@@ -208,19 +219,20 @@ router.post('/login',
 router.post('/anonymous',
   async (req, res) => {
     try {
-      const { sessionId } = req.body;
+      const { sessionId } = req.body || {};
 
-      // Generate unique anonymous credentials
-      const anonymousId = 'anon_' + Math.random().toString(36).substr(2, 12);
-      const anonymousUsername = 'Anonymous_' + Math.random().toString(36).substr(2, 6);
+      // Generate cryptographically secure unique anonymous credentials
+      const anonymousId = `anon_${Date.now().toString(36)}_${crypto.randomBytes(8).toString('hex')}`;
+      const anonymousUsername = `Anonymous_${crypto.randomBytes(4).toString('hex')}`;
+      const randomPassword = crypto.randomBytes(24).toString('base64url');
 
       // Create temporary anonymous user
       const anonymousUser = new User({
         username: anonymousUsername,
         email: `${anonymousId}@anonymous.temp`,
-        password: Math.random().toString(36).substr(2, 15), // Random password
+        password: randomPassword,
         role: 'patient',
-        anonymousId: anonymousId,
+        anonymousId,
         preferences: {
           anonymousMode: true,
           crisisAlerts: true,
@@ -228,10 +240,11 @@ router.post('/anonymous',
         }
       });
 
-      await anonymousUser.save();
+      const token = jwt.generateAccessToken(anonymousUser);
+      const refreshToken = jwt.generateRefreshToken(anonymousUser);
+      anonymousUser.refreshTokenHash = hashRefreshToken(refreshToken);
 
-      // Generate JWT token for anonymous user
-      const token = anonymousUser.generateToken();
+      await anonymousUser.save();
 
       res.status(201).json({
         message: 'Anonymous session created',
@@ -243,13 +256,14 @@ router.post('/anonymous',
           isAnonymous: true
         },
         token,
+        refreshToken,
         sessionId: sessionId || null
       });
     } catch (error) {
       console.error('Anonymous login error:', error);
       res.status(500).json({
         error: 'Anonymous login failed',
-        details: error.message
+        details: devErrorDetails(error)
       });
     }
   }
@@ -260,35 +274,43 @@ router.get('/verify',
   auth.authenticateToken,
   async (req, res) => {
     try {
-      // Update last active timestamp
-      await req.user.updateLastActive();
+      const now = new Date();
+      req.user.lastActive = now;
+      await User.updateOne({ _id: req.user._id }, { $set: { lastActive: now } });
 
       res.json({
         valid: true,
         user: req.user.toJSON(),
         role: req.user.role,
         isAnonymous: !!req.user.anonymousId,
-        expiresIn: process.env.JWT_EXPIRES_IN || '7d'
+        expiresIn: process.env.JWT_ACCESS_EXPIRES_IN || '1h'
       });
     } catch (error) {
       console.error('Token verification error:', error);
       res.status(500).json({
         error: 'Token verification failed',
-        details: error.message
+        details: devErrorDetails(error)
       });
     }
   }
 );
 
-// Logout user
+// Logout user and revoke active access & refresh tokens
 router.post('/logout',
   auth.authenticateToken,
   async (req, res) => {
     try {
-      // Update user online status
-      req.user.isOnline = false;
-      req.user.lastSeen = new Date();
-      await req.user.save();
+      await User.updateOne(
+        { _id: req.user._id },
+        {
+          $set: {
+            isOnline: false,
+            lastSeen: new Date(),
+            refreshTokenHash: null
+          },
+          $inc: { tokenVersion: 1 }
+        }
+      );
 
       res.json({
         message: 'Logout successful'
@@ -297,7 +319,7 @@ router.post('/logout',
       console.error('Logout error:', error);
       res.status(500).json({
         error: 'Logout failed',
-        details: error.message
+        details: devErrorDetails(error)
       });
     }
   }
@@ -307,12 +329,7 @@ router.post('/logout',
 router.post('/refresh',
   async (req, res) => {
     try {
-      const { refreshToken } = req.body;
-
-      console.log('Refresh token request received');
-      console.log('Token type:', typeof refreshToken);
-      console.log('Token length:', refreshToken ? refreshToken.length : 'N/A');
-      console.log('Token preview:', refreshToken ? refreshToken.substring(0, 50) + '...' : 'N/A');
+      const { refreshToken } = req.body || {};
 
       if (!refreshToken) {
         return res.status(401).json({
@@ -320,18 +337,14 @@ router.post('/refresh',
         });
       }
 
-      // Validate token format
       if (typeof refreshToken !== 'string' || !refreshToken.trim()) {
         return res.status(401).json({
           error: 'Invalid refresh token format'
         });
       }
 
-      // Check if token has the basic JWT structure (three parts separated by dots)
-      const tokenParts = refreshToken.trim().split('.');
-      if (tokenParts.length !== 3) {
-        console.log('Token parts count:', tokenParts.length);
-        console.log('Token parts:', tokenParts);
+      const trimmedToken = refreshToken.trim();
+      if (trimmedToken.split('.').length !== 3) {
         return res.status(401).json({
           error: 'Malformed refresh token - invalid structure'
         });
@@ -339,15 +352,14 @@ router.post('/refresh',
 
       let decoded;
       try {
-        decoded = jwt.verifyToken(refreshToken);
+        decoded = jwt.verifyRefreshToken(trimmedToken);
       } catch (jwtError) {
-        console.error('JWT verification error:', jwtError.message);
         return res.status(401).json({
           error: 'Invalid refresh token',
-          details: jwtError.message
+          details: devErrorDetails(jwtError)
         });
       }
-      
+
       if (decoded.type !== 'refresh') {
         return res.status(401).json({
           error: 'Invalid refresh token'
@@ -355,15 +367,55 @@ router.post('/refresh',
       }
 
       const user = await User.findById(decoded.id);
-      if (!user || !user.isActive) {
+      const isSuspended = Boolean(user?.suspendedUntil && user.suspendedUntil > new Date());
+      if (!user || !user.isActive || isSuspended) {
         return res.status(401).json({
           error: 'Invalid refresh token'
         });
       }
 
-      // Generate new tokens
+      if ((decoded.tokenVersion ?? 0) !== (user.tokenVersion ?? 0)) {
+        return res.status(401).json({
+          error: 'Refresh token has been revoked'
+        });
+      }
+
+      if (!user.refreshTokenHash) {
+        return res.status(401).json({
+          error: 'Invalid refresh token'
+        });
+      }
+
+      const incomingHash = hashRefreshToken(trimmedToken);
+      const storedBuffer = Buffer.from(user.refreshTokenHash, 'hex');
+      const incomingBuffer = Buffer.from(incomingHash, 'hex');
+
+      if (
+        storedBuffer.length !== incomingBuffer.length ||
+        !crypto.timingSafeEqual(storedBuffer, incomingBuffer)
+      ) {
+        // Possible token reuse: revoke active session tokens
+        await User.updateOne(
+          { _id: user._id },
+          {
+            $set: { refreshTokenHash: null },
+            $inc: { tokenVersion: 1 }
+          }
+        );
+        return res.status(401).json({
+          error: 'Invalid refresh token'
+        });
+      }
+
+      // Rotate refresh token and issue new access token
       const newAccessToken = jwt.generateAccessToken(user);
       const newRefreshToken = jwt.generateRefreshToken(user);
+      const newRefreshHash = hashRefreshToken(newRefreshToken);
+
+      await User.updateOne(
+        { _id: user._id },
+        { $set: { refreshTokenHash: newRefreshHash } }
+      );
 
       res.json({
         token: newAccessToken,
@@ -374,7 +426,7 @@ router.post('/refresh',
       console.error('Token refresh error:', error);
       res.status(401).json({
         error: 'Token refresh failed',
-        details: error.message
+        details: devErrorDetails(error)
       });
     }
   }
@@ -392,13 +444,13 @@ router.get('/me',
       console.error('Get profile error:', error);
       res.status(500).json({
         error: 'Failed to get profile',
-        details: error.message
+        details: devErrorDetails(error)
       });
     }
   }
 );
 
-// Update user profile
+// Update user profile (whitelisted fields only)
 router.put('/profile',
   auth.authenticateToken,
   validation.validate(validation.validateProfileUpdate),
@@ -406,12 +458,34 @@ router.put('/profile',
     try {
       const { profile, preferences } = req.body;
 
-      if (profile) {
-        Object.assign(req.user.profile, profile);
+      if (preferences && typeof preferences === 'object') {
+        if (preferences.anonymousMode === true && req.user.role !== 'patient') {
+          return res.status(403).json({
+            error: 'Only patient accounts can enable anonymous mode'
+          });
+        }
+
+        if (!req.user.preferences) {
+          req.user.preferences = {};
+        }
+
+        for (const field of ALLOWED_PREFERENCE_FIELDS) {
+          if (Object.prototype.hasOwnProperty.call(preferences, field)) {
+            req.user.preferences[field] = preferences[field];
+          }
+        }
       }
 
-      if (preferences) {
-        Object.assign(req.user.preferences, preferences);
+      if (profile && typeof profile === 'object') {
+        if (!req.user.profile) {
+          req.user.profile = {};
+        }
+
+        for (const field of ALLOWED_PROFILE_FIELDS) {
+          if (Object.prototype.hasOwnProperty.call(profile, field)) {
+            req.user.profile[field] = profile[field];
+          }
+        }
       }
 
       await req.user.save();
@@ -424,7 +498,7 @@ router.put('/profile',
       console.error('Profile update error:', error);
       res.status(500).json({
         error: 'Profile update failed',
-        details: error.message
+        details: devErrorDetails(error)
       });
     }
   }

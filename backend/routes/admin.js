@@ -1,8 +1,25 @@
 const express = require('express');
-const { User, Session, Message, Response, CrisisAlert, Assessment } = require('../models');
+const { User, Session, Message, CrisisAlert } = require('../models');
 const { authenticateToken, requireAdmin } = require('../utils/auth');
 
 const router = express.Router();
+
+const getPeriodStartDate = (timeRange) => {
+  const startDate = new Date();
+  switch (timeRange) {
+    case '7d':
+      startDate.setDate(startDate.getDate() - 7);
+      break;
+    case '90d':
+      startDate.setDate(startDate.getDate() - 90);
+      break;
+    case '30d':
+    default:
+      startDate.setDate(startDate.getDate() - 30);
+      break;
+  }
+  return startDate;
+};
 
 /**
  * @route   GET /api/admin/analytics/overview
@@ -15,26 +32,11 @@ router.get('/analytics/overview',
   async (req, res) => {
     try {
       const { timeRange = '30d' } = req.query;
-      
-      // Calculate date range
-      let startDate = new Date();
-      switch (timeRange) {
-        case '7d':
-          startDate.setDate(startDate.getDate() - 7);
-          break;
-        case '30d':
-          startDate.setDate(startDate.getDate() - 30);
-          break;
-        case '90d':
-          startDate.setDate(startDate.getDate() - 90);
-          break;
-        default:
-          startDate.setDate(startDate.getDate() - 30);
-      }
+      const startDate = getPeriodStartDate(timeRange);
 
       // Get total users count
       const totalUsers = await User.countDocuments({ isActive: true });
-      
+
       // Get users by role
       const usersByRole = await User.aggregate([
         { $match: { isActive: true } },
@@ -48,21 +50,18 @@ router.get('/analytics/overview',
       });
 
       // Get completed sessions - using endedAt instead of completedAt
-      // Also try without endedAt filter as backup for sessions that might not have endedAt populated
+      // Also fall back to createdAt for closed sessions that might not have endedAt populated
       let completedSessions = await Session.countDocuments({
         status: 'closed',
         endedAt: { $gte: startDate }
       });
 
-      // If no sessions found with endedAt, try with just status and createdAt
       if (completedSessions === 0) {
         completedSessions = await Session.countDocuments({
           status: 'closed',
           createdAt: { $gte: startDate }
         });
       }
-
-      console.log(`Analytics Debug - Active: ${activeSessions}, Completed: ${completedSessions}`);
 
       // Get total sessions ever
       const totalSessions = await Session.countDocuments();
@@ -82,14 +81,13 @@ router.get('/analytics/overview',
         }
       ]);
 
-      // Convert sessionsByType array to object
       const sessionTypeStats = {
         chatbot: 0,
         peer: 0,
         counselor: 0
       };
-      sessionsByType.forEach(item => {
-        if (sessionTypeStats.hasOwnProperty(item._id)) {
+      sessionsByType.forEach((item) => {
+        if (Object.prototype.hasOwnProperty.call(sessionTypeStats, item._id)) {
           sessionTypeStats[item._id] = item.count;
         }
       });
@@ -109,15 +107,14 @@ router.get('/analytics/overview',
         }
       ]);
 
-      // Convert to severity distribution
       const severityDistribution = {
         mild: 0,
         moderate: 0,
         severe: 0,
         critical: 0
       };
-      sessionsBySeverity.forEach(item => {
-        if (severityDistribution.hasOwnProperty(item._id)) {
+      sessionsBySeverity.forEach((item) => {
+        if (Object.prototype.hasOwnProperty.call(severityDistribution, item._id)) {
           severityDistribution[item._id] = item.count;
         }
       });
@@ -129,21 +126,20 @@ router.get('/analytics/overview',
           createdAt: { $gte: startDate }
         });
       } catch (error) {
-        console.warn('CrisisAlert collection not found, using sessions with critical/severe severity');
+        console.warn('CrisisAlert query failed, falling back to critical/severe sessions');
         crisisAlerts = await Session.countDocuments({
           severity: { $in: ['critical', 'severe'] },
           createdAt: { $gte: startDate }
         });
       }
 
-      // Calculate response metrics - using endedAt instead of completedAt
+      // Calculate average session duration (in minutes) within timeframe
       const avgSessionDuration = await Session.aggregate([
         {
           $match: {
             status: 'closed',
-            endedAt: { $gte: startDate },
-            startedAt: { $exists: true },
-            endedAt: { $exists: true }
+            startedAt: { $exists: true, $ne: null },
+            endedAt: { $gte: startDate, $ne: null }
           }
         },
         {
@@ -151,7 +147,7 @@ router.get('/analytics/overview',
             duration: {
               $divide: [
                 { $subtract: ['$endedAt', '$startedAt'] },
-                1000 * 60 // Convert to minutes
+                1000 * 60
               ]
             }
           }
@@ -163,6 +159,27 @@ router.get('/analytics/overview',
           }
         }
       ]);
+
+      // Aggregate real user satisfaction ratings from Session.rating
+      const satisfactionStats = await Session.aggregate([
+        {
+          $match: {
+            createdAt: { $gte: startDate },
+            rating: { $gte: 1, $lte: 5 }
+          }
+        },
+        {
+          $group: {
+            _id: null,
+            avgRating: { $avg: '$rating' }
+          }
+        }
+      ]);
+
+      const satisfaction =
+        satisfactionStats.length > 0 && satisfactionStats[0].avgRating != null
+          ? Math.round(satisfactionStats[0].avgRating * 100) / 100
+          : 0;
 
       // Get peak hours analysis
       const peakHoursData = await Session.aggregate([
@@ -190,10 +207,10 @@ router.get('/analytics/overview',
         }
       ]);
 
-      // Format peak hours
-      const peakHours = peakHoursData.map(item => {
+      // Format peak hours with 24-hour wrap
+      const peakHours = peakHoursData.map((item) => {
         const hour = item._id;
-        const nextHour = hour + 1;
+        const nextHour = (hour + 1) % 24;
         return `${hour.toString().padStart(2, '0')}:00-${nextHour.toString().padStart(2, '0')}:00`;
       });
 
@@ -204,15 +221,15 @@ router.get('/analytics/overview',
 
       const responseMetrics = {
         averageResponseTime: avgSessionDuration.length > 0 ? avgSessionDuration[0].avgDuration : 0,
-        peakHours: peakHours,
-        satisfaction: 4.2, // This would come from user ratings if implemented
-        totalMessages: totalMessages
+        peakHours,
+        satisfaction,
+        totalMessages
       };
 
       // Get online users
-      const onlineUsers = await User.countDocuments({ 
+      const onlineUsers = await User.countDocuments({
         isOnline: true,
-        isActive: true 
+        isActive: true
       });
 
       const analytics = {
@@ -238,7 +255,6 @@ router.get('/analytics/overview',
         success: true,
         data: analytics
       });
-
     } catch (error) {
       console.error('Admin analytics error:', error);
       res.status(500).json({
@@ -261,21 +277,7 @@ router.get('/analytics/crisis',
   async (req, res) => {
     try {
       const { timeRange = '30d' } = req.query;
-      
-      let startDate = new Date();
-      switch (timeRange) {
-        case '7d':
-          startDate.setDate(startDate.getDate() - 7);
-          break;
-        case '30d':
-          startDate.setDate(startDate.getDate() - 30);
-          break;
-        case '90d':
-          startDate.setDate(startDate.getDate() - 90);
-          break;
-        default:
-          startDate.setDate(startDate.getDate() - 30);
-      }
+      const startDate = getPeriodStartDate(timeRange);
 
       let crisisMetrics = {
         total: 0,
@@ -285,7 +287,6 @@ router.get('/analytics/crisis',
       };
 
       try {
-        // Try to get from CrisisAlert collection if it exists
         const totalCrisis = await CrisisAlert.countDocuments({
           createdAt: { $gte: startDate }
         });
@@ -300,21 +301,21 @@ router.get('/analytics/crisis',
           createdAt: { $gte: startDate }
         });
 
-        // Calculate average resolution time
+        // Calculate average resolution time using CrisisAlert.response.respondedAt
         const resolutionTimes = await CrisisAlert.aggregate([
           {
             $match: {
               status: 'resolved',
               createdAt: { $gte: startDate },
-              resolvedAt: { $exists: true }
+              'response.respondedAt': { $exists: true, $ne: null }
             }
           },
           {
             $project: {
               resolutionTime: {
                 $divide: [
-                  { $subtract: ['$resolvedAt', '$createdAt'] },
-                  1000 * 60 // Convert to minutes
+                  { $subtract: ['$response.respondedAt', '$createdAt'] },
+                  1000 * 60
                 ]
               }
             }
@@ -333,11 +334,9 @@ router.get('/analytics/crisis',
           pending: pendingCrisis,
           averageResolutionTime: resolutionTimes.length > 0 ? resolutionTimes[0].avgTime : 0
         };
-
       } catch (error) {
-        console.warn('CrisisAlert collection not found, using session severity data');
-        
-        // Fallback to using session severity as crisis indicators
+        console.warn('CrisisAlert query failed, falling back to session severity data');
+
         const severeCases = await Session.countDocuments({
           severity: { $in: ['critical', 'severe'] },
           createdAt: { $gte: startDate }
@@ -349,13 +348,11 @@ router.get('/analytics/crisis',
           createdAt: { $gte: startDate }
         });
 
-        const pendingSevere = severeCases - resolvedSevere;
-
         crisisMetrics = {
           total: severeCases,
           resolved: resolvedSevere,
-          pending: pendingSevere,
-          averageResolutionTime: 15 // Default estimate
+          pending: severeCases - resolvedSevere,
+          averageResolutionTime: 0
         };
       }
 
@@ -363,7 +360,6 @@ router.get('/analytics/crisis',
         success: true,
         data: crisisMetrics
       });
-
     } catch (error) {
       console.error('Crisis analytics error:', error);
       res.status(500).json({
@@ -386,21 +382,7 @@ router.get('/analytics/users',
   async (req, res) => {
     try {
       const { timeRange = '30d' } = req.query;
-      
-      let startDate = new Date();
-      switch (timeRange) {
-        case '7d':
-          startDate.setDate(startDate.getDate() - 7);
-          break;
-        case '30d':
-          startDate.setDate(startDate.getDate() - 30);
-          break;
-        case '90d':
-          startDate.setDate(startDate.getDate() - 90);
-          break;
-        default:
-          startDate.setDate(startDate.getDate() - 30);
-      }
+      const startDate = getPeriodStartDate(timeRange);
 
       // Get new registrations
       const newRegistrations = await User.countDocuments({
@@ -432,7 +414,7 @@ router.get('/analytics/users',
           }
         },
         {
-          $sort: { '_id': 1 }
+          $sort: { _id: 1 }
         }
       ]);
 
@@ -449,7 +431,6 @@ router.get('/analytics/users',
         success: true,
         data: userAnalytics
       });
-
     } catch (error) {
       console.error('User analytics error:', error);
       res.status(500).json({

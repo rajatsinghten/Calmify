@@ -32,10 +32,10 @@ const ANONYMOUS_ADJECTIVES = [
  * @returns {string} Anonymous ID like "HopefulStar-7429"
  */
 function generateAnonymousId() {
-  const prefix = ANONYMOUS_PREFIXES[Math.floor(Math.random() * ANONYMOUS_PREFIXES.length)];
-  const adjective = ANONYMOUS_ADJECTIVES[Math.floor(Math.random() * ANONYMOUS_ADJECTIVES.length)];
-  const number = Math.floor(Math.random() * 9000) + 1000; // 4 digit number
-  
+  const prefix = ANONYMOUS_PREFIXES[crypto.randomInt(0, ANONYMOUS_PREFIXES.length)];
+  const adjective = ANONYMOUS_ADJECTIVES[crypto.randomInt(0, ANONYMOUS_ADJECTIVES.length)];
+  const number = crypto.randomInt(1000, 10000); // 4 digit number
+
   return `${adjective}${prefix}-${number}`;
 }
 
@@ -114,7 +114,7 @@ function generateRefreshToken(payload) {
   };
   
   return jwt.sign(tokenPayload, process.env.JWT_REFRESH_SECRET, { 
-    expiresIn: '30d',
+    expiresIn: process.env.JWT_REFRESH_EXPIRES_IN || '7d',
     issuer: 'calmify-platform',
     audience: 'calmify-users'
   });
@@ -130,6 +130,10 @@ function verifyToken(token, type = 'access') {
   if (!token) {
     throw new Error('Token is required');
   }
+
+  if (type !== 'access' && type !== 'refresh') {
+    throw new Error(`Unsupported token type: ${type}`);
+  }
   
   const secret = type === 'refresh' ? process.env.JWT_REFRESH_SECRET : process.env.JWT_SECRET;
   
@@ -143,7 +147,7 @@ function verifyToken(token, type = 'access') {
       audience: 'calmify-users'
     });
     
-    if (decoded.type !== type) {
+    if (!decoded.type || decoded.type !== type) {
       throw new Error(`Invalid token type. Expected ${type}, got ${decoded.type}`);
     }
     
@@ -221,6 +225,18 @@ async function comparePassword(password, hash) {
 const ENCRYPTION_ALGORITHM = 'aes-256-gcm';
 
 /**
+ * Derives a 32-byte key from a secret string or buffer using SHA-256
+ * @param {string|Buffer} rawKey - Raw key material
+ * @returns {Buffer} 32-byte encryption key
+ */
+function deriveEncryptionKey(rawKey) {
+  if (Buffer.isBuffer(rawKey) && rawKey.length === 32) {
+    return rawKey;
+  }
+  return crypto.createHash('sha256').update(String(rawKey), 'utf8').digest();
+}
+
+/**
  * Encrypts message content
  * @param {string} text - Text to encrypt
  * @param {string} key - Encryption key (optional, uses env var if not provided)
@@ -236,8 +252,9 @@ function encryptMessage(text, key = null) {
     throw new Error('Encryption key is required');
   }
   
-  const iv = crypto.randomBytes(16);
-  const cipher = crypto.createCipher(ENCRYPTION_ALGORITHM, encryptionKey);
+  const derivedKey = deriveEncryptionKey(encryptionKey);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv(ENCRYPTION_ALGORITHM, derivedKey, iv);
   cipher.setAAD(Buffer.from('calmify-message'));
   
   let encrypted = cipher.update(text, 'utf8', 'hex');
@@ -280,8 +297,16 @@ function decryptMessage(encryptedData, key = null) {
   }
   
   try {
-    const decipher = crypto.createDecipher(ENCRYPTION_ALGORITHM, decryptionKey);
-    decipher.setAuthTag(Buffer.from(authTag, 'hex'));
+    const derivedKey = deriveEncryptionKey(decryptionKey);
+    const ivBuffer = Buffer.from(iv, 'hex');
+    const authTagBuffer = Buffer.from(authTag, 'hex');
+
+    if (ivBuffer.length !== 12) {
+      throw new Error('Invalid IV length');
+    }
+
+    const decipher = crypto.createDecipheriv(ENCRYPTION_ALGORITHM, derivedKey, ivBuffer);
+    decipher.setAuthTag(authTagBuffer);
     decipher.setAAD(Buffer.from('calmify-message'));
     
     let decrypted = decipher.update(encrypted, 'hex', 'utf8');
@@ -298,17 +323,22 @@ function decryptMessage(encryptedData, key = null) {
  */
 
 /**
- * Generates cryptographically secure random string
+ * Generates cryptographically secure random string without modulo bias
  * @param {number} length - Length of string to generate
  * @param {string} charset - Character set to use
  * @returns {string} Random string
  */
 function generateSecureRandomString(length = 32, charset = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789') {
+  if (!Number.isInteger(length) || length < 0) {
+    throw new Error('Length must be a non-negative integer');
+  }
+  if (!charset || typeof charset !== 'string') {
+    throw new Error('Charset must be a non-empty string');
+  }
+
   let result = '';
-  const bytes = crypto.randomBytes(length);
-  
   for (let i = 0; i < length; i++) {
-    result += charset[bytes[i] % charset.length];
+    result += charset[crypto.randomInt(0, charset.length)];
   }
   
   return result;

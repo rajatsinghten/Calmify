@@ -1,12 +1,28 @@
 const express = require('express');
+const mongoose = require('mongoose');
+const rateLimit = require('express-rate-limit');
+const OpenAI = require('openai');
 const { auth } = require('../utils');
 const { AIChat } = require('../models');
-const { analyzeMessageForCrisis, processMessageForCrisis } = require('../utils/crisisDetection');
-const OpenAI = require('openai');
+const crisisDetection = require('../utils/crisisDetection');
+const { redactPII, validateAIOutput } = require('../utils/aiChatbot');
 
 const router = express.Router();
 
-// Initialize Groq AI client (OpenAI compatible)
+// Per-user rate limiter for AI chat requests
+const aiChatLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  max: 20,
+  keyGenerator: (req) => req.user?.id?.toString() || req.ip,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    error: 'Too many AI chat requests. Please wait a moment before sending another message.'
+  }
+});
+
+// Initialize Groq AI client (OpenAI compatible) with bounded timeout
 const initializeGroq = () => {
   try {
     if (!process.env.GROQ_API_KEY) {
@@ -16,7 +32,8 @@ const initializeGroq = () => {
 
     const client = new OpenAI({
       apiKey: process.env.GROQ_API_KEY,
-      baseURL: 'https://api.groq.com/openai/v1'
+      baseURL: 'https://api.groq.com/openai/v1',
+      timeout: 20000
     });
 
     console.log('✅ Groq AI client initialized for chatbot');
@@ -28,8 +45,6 @@ const initializeGroq = () => {
 };
 
 const groqClient = initializeGroq();
-
-// Database storage for conversations (replacing in-memory storage)
 
 // Psychology expert system prompt
 const PSYCHOLOGY_EXPERT_PROMPT = `You are Dr. Sarah, a compassionate and experienced clinical psychologist and mental health expert working for Calmify, a comprehensive mental health support platform. You specialize in cognitive behavioral therapy, mindfulness-based interventions, and crisis intervention.
@@ -63,19 +78,37 @@ Crisis Resources to provide when needed:
 
 Remember: You're here to provide support, hope, and practical tools for mental wellness.`;
 
-// Simple psychology expert chatbot endpoint
+// Psychology expert chatbot endpoint
 router.post('/chat',
   auth.authenticateToken,
+  aiChatLimiter,
   async (req, res) => {
     try {
       const { message, conversationId } = req.body;
       const userId = req.user.id;
 
-      if (!message || !message.trim()) {
+      if (typeof message !== 'string') {
         return res.status(400).json({
           success: false,
-          error: 'Message is required'
+          error: 'Message must be a string'
         });
+      }
+
+      const trimmedMessage = message.trim();
+      if (trimmedMessage.length < 1 || trimmedMessage.length > 2000) {
+        return res.status(400).json({
+          success: false,
+          error: 'Message must be between 1 and 2000 characters'
+        });
+      }
+
+      if (conversationId !== undefined && conversationId !== null) {
+        if (typeof conversationId !== 'string' || !mongoose.Types.ObjectId.isValid(conversationId)) {
+          return res.status(400).json({
+            success: false,
+            error: 'Invalid conversationId'
+          });
+        }
       }
 
       // Find existing chat or create new one
@@ -89,53 +122,68 @@ router.post('/chat',
           });
         }
       } else {
-        // Check if user has an active chat first
         chat = await AIChat.getActiveChat(userId);
-        
         if (!chat) {
-          // Create new chat if no active chat exists
           chat = await AIChat.createNewChat(userId);
         }
       }
 
       // Add user message to chat
-      await chat.addMessage('user', message.trim());
+      await chat.addMessage('user', trimmedMessage);
 
       // CRISIS DETECTION FIRST - Before AI processing
-      const crisisAnalysis = analyzeMessageForCrisis(message.trim());
+      const crisisAnalysis = crisisDetection.analyzeMessageForCrisis(trimmedMessage);
       const crisisDetected = crisisAnalysis.isCrisis;
 
-      console.log('🔍 Crisis analysis for message:', {
-        message: message.trim().substring(0, 50) + '...',
-        isCrisis: crisisDetected,
-        severity: crisisAnalysis.severity,
-        confidence: crisisAnalysis.confidence
-      });
-
-      // If crisis detected, process for automatic escalation IMMEDIATELY
       if (crisisDetected) {
-        console.log('🚨 Crisis detected in AI chat - processing escalation...');
+        console.log('🚨 Crisis detected in AI chat:', {
+          chatId: chat._id,
+          userId,
+          severity: crisisAnalysis.severity,
+          confidence: crisisAnalysis.confidence
+        });
 
         try {
-          // Import additional crisis functions
-          const { createCrisisAlert } = require('../utils/crisisDetection');
-          
-          // Create crisis alert
-          const alert = await createCrisisAlert(
-            chat._id, // Use chat ID as message ID for AI chats
+          const alert = await crisisDetection.createCrisisAlert(
+            null,
             userId,
-            null, // AI chats don't have session IDs
+            null,
             crisisAnalysis
           );
 
-          console.log('✅ Crisis alert created:', alert._id);
+          alert.type = 'ai-detection';
+          alert.metadata = alert.metadata || {};
+          alert.metadata.aiChatId = chat._id;
+          await alert.save();
 
-          // For critical severity, user should be redirected to RequestCounselorPage
-          if (crisisAnalysis.severity === 'critical') {
-            console.log('� Critical crisis detected - will redirect user to RequestCounselorPage');
+          if (typeof crisisDetection.sendEmergencyNotifications === 'function') {
+            await crisisDetection.sendEmergencyNotifications(alert);
+          }
+
+          let crisisSession = null;
+          if (
+            crisisAnalysis.severity === 'critical' &&
+            typeof crisisDetection.createCriticalCounselorRequest === 'function'
+          ) {
+            crisisSession = await crisisDetection.createCriticalCounselorRequest(alert);
+          }
+
+          const io = req.app?.get?.('io');
+          if (io) {
+            io.to('crisis_responders').emit('crisis-alert', {
+              alert: {
+                _id: alert._id,
+                severity: alert.severity,
+                user: alert.user?._id || userId,
+                session: crisisSession?._id || null,
+                source: 'ai_chat',
+                confidence: crisisAnalysis.confidence
+              },
+              timestamp: new Date()
+            });
           }
         } catch (crisisError) {
-          console.error('❌ Error processing crisis message:', crisisError);
+          console.error('❌ Error processing crisis alert in AI chat:', crisisError);
         }
       }
 
@@ -145,10 +193,9 @@ router.post('/chat',
       let responseText;
       let isAIGenerated = false;
 
-      // Try Groq AI first
+      // Try Groq AI first (redacting direct PII and validating output safety)
       if (groqClient) {
         try {
-          // Build messages for OpenAI
           const messages = [
             {
               role: 'system',
@@ -156,35 +203,41 @@ router.post('/chat',
             }
           ];
 
-          // Add conversation history (last 10 messages for context)
           const contextMessages = recentMessages.slice(-10);
           for (const msg of contextMessages) {
             messages.push({
               role: msg.role,
-              content: msg.content
+              content: redactPII(msg.content)
             });
           }
 
           const response = await groqClient.chat.completions.create({
             model: process.env.GROQ_MODEL || 'llama-3.1-8b-instant',
-            messages: messages,
+            messages,
             max_tokens: 400,
             temperature: 0.7,
             top_p: 0.9
           });
 
-          responseText = response.choices[0]?.message?.content;
-          isAIGenerated = true;
+          const rawAIResponse = response.choices[0]?.message?.content;
+          const validated = validateAIOutput(rawAIResponse, {
+            isCrisis: crisisDetected,
+            originalMessage: trimmedMessage
+          });
 
+          if (validated.safe) {
+            responseText = validated.text;
+            isAIGenerated = true;
+          }
         } catch (aiError) {
-          console.error('Groq AI error:', aiError);
+          console.error('Groq AI error:', aiError.message);
           responseText = null;
         }
       }
 
-      // Fallback to rule-based responses if AI fails
+      // Fallback to rule-based responses if AI fails or output fails safety check
       if (!responseText) {
-        responseText = generateFallbackResponse(message.trim());
+        responseText = generateFallbackResponse(trimmedMessage);
       }
 
       // Add crisis response to the bot's message if crisis was detected
@@ -215,7 +268,6 @@ router.post('/chat',
           title: chat.title
         }
       });
-
     } catch (error) {
       console.error('Chat error:', error);
       res.status(500).json({
@@ -230,57 +282,45 @@ router.post('/chat',
 // Fallback responses for when AI is unavailable
 const generateFallbackResponse = (message) => {
   const text = message.toLowerCase();
-  
-  // Crisis detection - use comprehensive crisis analysis
-  const crisisAnalysis = analyzeMessageForCrisis(message);
+
+  const crisisAnalysis = crisisDetection.analyzeMessageForCrisis(message);
   if (crisisAnalysis.isCrisis) {
     if (crisisAnalysis.severity === 'critical') {
       return "I'm very concerned about what you've shared with me. Your life has value and there are people who want to help. I've immediately notified our crisis support team and they will reach out to you very soon. For immediate help: National Suicide Prevention Lifeline at 988, Crisis Text Line by texting HOME to 741741, or call 911 if you're in immediate danger. You don't have to go through this alone.";
-    } else {
-      return "I'm concerned about what you've shared, and I want you to know that support is available. Our team has been notified and someone will reach out to provide additional help. In the meantime, if you need immediate support: 988 for crisis support, or text HOME to 741741. You matter, and there are people who care about you.";
     }
+    return "I'm concerned about what you've shared, and I want you to know that support is available. Our team has been notified and someone will reach out to provide additional help. In the meantime, if you need immediate support: 988 for crisis support, or text HOME to 741741. You matter, and there are people who care about you.";
   }
 
-  // Greeting
   if (text.includes('hello') || text.includes('hi') || text.match(/^(good morning|good afternoon|good evening)/)) {
     return "Hello! I'm Dr. Sarah, and I'm here to support you. It takes courage to reach out, and I'm glad you're here. How are you feeling today, and what would you like to talk about?";
   }
 
-  // Depression/sadness
   if (text.includes('depressed') || text.includes('sad') || text.includes('hopeless') || text.includes('empty')) {
     return "I hear that you're going through a really difficult time, and I want you to know that your feelings are completely valid. Depression can make everything feel overwhelming, but you're not alone in this. Can you tell me a bit more about what's been weighing on your mind lately?";
   }
 
-  // Anxiety/worry
   if (text.includes('anxious') || text.includes('worried') || text.includes('panic') || text.includes('stressed')) {
     return "Anxiety can feel incredibly overwhelming, and I want you to know that what you're experiencing is real and valid. Let's take this one step at a time. First, try taking a slow, deep breath with me. Would you like to try a simple grounding technique, or would you prefer to talk about what's been causing these anxious feelings?";
   }
 
-  // Stress
   if (text.includes('stressed') || text.includes('overwhelmed') || text.includes('pressure')) {
     return "It sounds like you're carrying a heavy load right now, and that's really challenging. Stress can affect us both mentally and physically. Let's work together to find some ways to help you feel more balanced. What's been your biggest source of stress lately?";
   }
 
-  // Sleep issues
   if (text.includes('sleep') || text.includes('insomnia') || text.includes('tired')) {
     return "Sleep difficulties can really impact our mental health and daily functioning. This is very common, especially when we're dealing with stress or emotional challenges. Can you tell me more about your sleep patterns? Are you having trouble falling asleep, staying asleep, or both?";
   }
 
-  // Relationships
   if (text.includes('relationship') || text.includes('family') || text.includes('friend') || text.includes('partner')) {
     return "Relationships can be both a source of great joy and significant stress. It sounds like you might be navigating some challenges in this area. Healthy relationships require communication, boundaries, and mutual respect. Would you like to share more about what's happening in your relationships?";
   }
 
-  // Therapy/help seeking
   if (text.includes('therapy') || text.includes('therapist') || text.includes('counselor') || text.includes('help')) {
     return "Seeking help is actually a sign of strength and self-awareness. Therapy can provide you with personalized tools and support to navigate life's challenges. While I can offer support and coping strategies, working with a licensed therapist can provide deeper, ongoing care. Would you like some guidance on finding a therapist or would you like to explore some coping strategies we can work on together?";
   }
 
-  // Default supportive response
   return "Thank you for sharing that with me. I can hear that this is important to you, and I want to make sure I understand what you're going through. Your feelings and experiences matter. Can you tell me a bit more about what's on your mind or how you've been feeling lately?";
 };
-
-// Crisis detection is now handled by the comprehensive crisisDetection utility
 
 // Get user's chat history
 router.get('/chats',
@@ -288,7 +328,7 @@ router.get('/chats',
   async (req, res) => {
     try {
       const userId = req.user.id;
-      const limit = parseInt(req.query.limit) || 20;
+      const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
 
       const chats = await AIChat.getUserChatHistory(userId, limit);
 
@@ -313,6 +353,13 @@ router.post('/chats/new',
     try {
       const userId = req.user.id;
       const { title } = req.body;
+
+      if (title !== undefined && (typeof title !== 'string' || title.length > 200)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Title must be a string up to 200 characters'
+        });
+      }
 
       const chat = await AIChat.createNewChat(userId, title);
 
@@ -342,8 +389,15 @@ router.get('/chats/:chatId',
       const userId = req.user.id;
       const { chatId } = req.params;
 
+      if (!mongoose.Types.ObjectId.isValid(chatId)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid chatId'
+        });
+      }
+
       const chat = await AIChat.findById(chatId);
-      
+
       if (!chat || chat.userId.toString() !== userId.toString()) {
         return res.status(404).json({
           success: false,
@@ -403,8 +457,15 @@ router.patch('/chats/:chatId/close',
       const userId = req.user.id;
       const { chatId } = req.params;
 
+      if (!mongoose.Types.ObjectId.isValid(chatId)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid chatId'
+        });
+      }
+
       const chat = await AIChat.findById(chatId);
-      
+
       if (!chat || chat.userId.toString() !== userId.toString()) {
         return res.status(404).json({
           success: false,

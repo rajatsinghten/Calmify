@@ -11,7 +11,8 @@ const noteSchema = new mongoose.Schema({
   
   // The patient the note is about
   patient: {
-    type: mongoose.Schema.Types.Mixed, // Allow both ObjectId and string for test patients
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
     required: true,
     index: true
   },
@@ -178,22 +179,31 @@ noteSchema.statics.findByCounselor = function(counselorId, options = {}) {
     if (toDate) query.createdAt.$lte = new Date(toDate);
   }
 
+  const safeLimit = Math.min(100, Math.max(1, parseInt(limit, 10) || 50));
+  const safeSkip = Math.max(0, parseInt(skip, 10) || 0);
+
   return this.find(query)
-    .populate('patient', 'username email profile.firstName profile.lastName')
-    .populate('session', 'title type createdAt')
+    .populate('patient', 'username email profile.firstName profile.lastName anonymousId preferences')
+    .populate('session', 'title helperType createdAt status')
     .sort({ createdAt: -1 })
-    .limit(limit)
-    .skip(skip);
+    .limit(safeLimit)
+    .skip(safeSkip);
 };
 
-// Static method to get notes by patient
-noteSchema.statics.findByPatient = function(patientId, counselorId = null) {
-  const query = { patient: patientId };
-  if (counselorId) query.counselor = counselorId;
-  
+// Static method to get notes by patient (counselorId is required to enforce ownership)
+noteSchema.statics.findByPatient = function(patientId, counselorId) {
+  if (!counselorId) {
+    throw new Error('counselorId is required when querying patient notes');
+  }
+
+  const query = {
+    patient: patientId,
+    counselor: counselorId
+  };
+
   return this.find(query)
     .populate('counselor', 'username profile.firstName profile.lastName')
-    .populate('session', 'title type createdAt')
+    .populate('session', 'title helperType createdAt status')
     .sort({ createdAt: -1 });
 };
 

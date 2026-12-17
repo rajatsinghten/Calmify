@@ -109,8 +109,10 @@ const handleCastErrorDB = (err) => {
 };
 
 const handleDuplicateFieldsDB = (err) => {
-  const value = err.errmsg.match(/(["'])(\\?.)*?\1/)[0];
-  const message = `Duplicate field value: ${value}. Please use another value!`;
+  const fields = err.keyValue ? Object.keys(err.keyValue) : [];
+  const message = fields.length > 0
+    ? `Duplicate value for field(s): ${fields.join(', ')}. Please use another value!`
+    : 'Duplicate field value. Please use another value!';
   return new ConflictError(message);
 };
 
@@ -134,71 +136,44 @@ const handleJWTExpiredError = () =>
  * Send error response in development
  */
 const sendErrorDev = (err, req, res) => {
-  // API
-  if (req.originalUrl.startsWith('/api')) {
-    return res.status(err.statusCode).json({
-      success: false,
-      error: err,
+  return res.status(err.statusCode).json({
+    success: false,
+    error: {
+      name: err.name,
       message: err.message,
-      errorCode: err.errorCode,
-      stack: err.stack,
-      errors: err.errors || undefined
-    });
-  }
-
-  // RENDERED WEBSITE
-  console.error('ERROR 💥', err);
-  return res.status(err.statusCode).render('error', {
-    title: 'Something went wrong!',
-    msg: err.message
+      statusCode: err.statusCode,
+      status: err.status,
+      errorCode: err.errorCode
+    },
+    message: err.message,
+    errorCode: err.errorCode,
+    stack: err.stack,
+    errors: err.errors || undefined
   });
 };
 
 /**
- * Send error response in production
+ * Send error response in production (and any non-development environment)
  */
 const sendErrorProd = (err, req, res) => {
-  // API
-  if (req.originalUrl.startsWith('/api')) {
-    // Operational, trusted error: send message to client
-    if (err.isOperational) {
-      return res.status(err.statusCode).json({
-        success: false,
-        message: err.message,
-        errorCode: err.errorCode,
-        errors: err.errors || undefined
-      });
-    }
-
-    // Programming or other unknown error: don't leak error details
-    // 1) Log error
-    console.error('ERROR 💥', err);
-    logger.error('Programming Error', { error: err, stack: err.stack });
-
-    // 2) Send generic message
-    return res.status(500).json({
-      success: false,
-      message: 'Something went wrong!',
-      errorCode: 'INTERNAL_ERROR'
-    });
-  }
-
-  // RENDERED WEBSITE
   // Operational, trusted error: send message to client
   if (err.isOperational) {
-    return res.status(err.statusCode).render('error', {
-      title: 'Something went wrong!',
-      msg: err.message
+    return res.status(err.statusCode).json({
+      success: false,
+      message: err.message,
+      errorCode: err.errorCode,
+      errors: err.errors || undefined
     });
   }
 
   // Programming or other unknown error: don't leak error details
   console.error('ERROR 💥', err);
-  logger.error('Programming Error', { error: err, stack: err.stack });
+  logger.error('Programming Error', { error: err.message, stack: err.stack });
 
-  return res.status(err.statusCode).render('error', {
-    title: 'Something went wrong!',
-    msg: 'Please try again later.'
+  return res.status(500).json({
+    success: false,
+    message: 'Something went wrong!',
+    errorCode: 'INTERNAL_ERROR'
   });
 };
 
@@ -212,8 +187,15 @@ const globalErrorHandler = (err, req, res, next) => {
   if (process.env.NODE_ENV === 'development') {
     sendErrorDev(err, req, res);
   } else {
-    let error = { ...err };
-    error.message = err.message;
+    let error = {
+      ...err,
+      name: err.name,
+      message: err.message,
+      code: err.code,
+      statusCode: err.statusCode,
+      status: err.status,
+      isOperational: err.isOperational
+    };
 
     // Handle specific error types
     if (error.name === 'CastError') error = handleCastErrorDB(error);
@@ -292,7 +274,7 @@ const handleCrisisError = (err, req, res, next) => {
  */
 const formatValidationErrors = (errors) => {
   return errors.array().map(error => ({
-    field: error.param,
+    field: error.path || error.param,
     message: error.msg,
     value: error.value,
     location: error.location

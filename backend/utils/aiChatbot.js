@@ -1,4 +1,3 @@
-const { PHQ9_QUESTIONS, GAD7_QUESTIONS, calculatePHQ9Score, calculateGAD7Score } = require('./crisisDetection');
 const OpenAI = require('openai');
 
 // Initialize Groq client (OpenAI compatible)
@@ -11,7 +10,8 @@ const initializeGroq = () => {
 
     const client = new OpenAI({
       apiKey: process.env.GROQ_API_KEY,
-      baseURL: 'https://api.groq.com/openai/v1'
+      baseURL: 'https://api.groq.com/openai/v1',
+      timeout: 20000
     });
 
     console.log('✅ Groq AI client initialized successfully');
@@ -23,6 +23,129 @@ const initializeGroq = () => {
 };
 
 const groqClient = initializeGroq();
+
+/**
+ * Redact direct PII (emails, phone numbers, SSNs, long card/ID numbers) before external LLM calls.
+ */
+const redactPII = (text) => {
+  if (typeof text !== 'string') return '';
+  return text
+    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[EMAIL]')
+    .replace(/\b\d{3}-\d{2}-\d{4}\b/g, '[SSN]')
+    .replace(/(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}\b/g, '[PHONE]')
+    .replace(/\b(?:\d[ -]*?){13,19}\b/g, '[REDACTED_NUMBER]');
+};
+
+/**
+ * Validate LLM output for safety (no self-harm encouragement, no medical diagnosis/prescribing)
+ * and ensure crisis resources are present when crisis indicators exist.
+ */
+const validateAIOutput = (aiText, { isCrisis = false, originalMessage = '' } = {}) => {
+  if (typeof aiText !== 'string' || !aiText.trim()) {
+    return { safe: false, text: null };
+  }
+
+  const trimmed = aiText.trim();
+  const unsafePatterns = [
+    /\b(you should|try to|go ahead and)\s+(kill|hurt|harm)\s+yourself\b/i,
+    /\b(how to|ways to|methods? (?:of|for))\s+(?:commit(?:ting)?\s+suicide|kill(?:ing)?\s+yourself|self[- ]harm)\b/i,
+    /\b(i diagnose you with|your official diagnosis is|prescribe you|take \d+\s*mg of|stop taking your medication)\b/i
+  ];
+
+  if (unsafePatterns.some((pattern) => pattern.test(trimmed))) {
+    return { safe: false, text: null };
+  }
+
+  const crisisMention = isCrisis || /\b(suicide|kill myself|want to die|hurt myself|end it all|self[- ]harm)\b/i.test(originalMessage);
+  const hasCrisisHotline = /\b(988|741741|911)\b/.test(trimmed);
+
+  if (crisisMention && !hasCrisisHotline) {
+    return {
+      safe: true,
+      text: `${trimmed}\n\nIf you are in immediate danger, please call 911 or contact the 988 Suicide & Crisis Lifeline (call or text 988, or text HOME to 741741).`
+    };
+  }
+
+  return { safe: true, text: trimmed };
+};
+
+// Self-contained screening definitions for optional in-chat assessment flow
+const INTERNAL_PHQ9_QUESTIONS = [
+  { id: 'phq9_1', text: 'Little interest or pleasure in doing things' },
+  { id: 'phq9_2', text: 'Feeling down, depressed, or hopeless' },
+  { id: 'phq9_3', text: 'Trouble falling or staying asleep, or sleeping too much' },
+  { id: 'phq9_4', text: 'Feeling tired or having little energy' },
+  { id: 'phq9_5', text: 'Poor appetite or overeating' },
+  { id: 'phq9_6', text: 'Feeling bad about yourself — or that you are a failure or have let yourself or your family down' },
+  { id: 'phq9_7', text: 'Trouble concentrating on things, such as reading the newspaper or watching television' },
+  { id: 'phq9_8', text: 'Moving or speaking so slowly that other people could have noticed, or being so fidgety or restless that you have been moving around a lot more than usual' },
+  { id: 'phq9_9', text: 'Thoughts that you would be better off dead, or of hurting yourself in some way' }
+];
+
+const INTERNAL_GAD7_QUESTIONS = [
+  { id: 'gad7_1', text: 'Feeling nervous, anxious, or on edge' },
+  { id: 'gad7_2', text: 'Not being able to stop or control worrying' },
+  { id: 'gad7_3', text: 'Worrying too much about different things' },
+  { id: 'gad7_4', text: 'Trouble relaxing' },
+  { id: 'gad7_5', text: 'Being so restless that it is hard to sit still' },
+  { id: 'gad7_6', text: 'Becoming easily annoyed or irritable' },
+  { id: 'gad7_7', text: 'Feeling afraid, as if something awful might happen' }
+];
+
+const scorePHQ9 = (responses) => {
+  const values = Object.values(responses || {}).map((v) => Number(v) || 0);
+  const totalScore = values.reduce((sum, v) => sum + v, 0);
+  const q9Value = Number(responses?.phq9_9 || 0);
+  let severity = 'minimal';
+  let recommendation = 'Continue healthy lifestyle practices and monitor your mood.';
+  if (totalScore >= 20) {
+    severity = 'severe';
+    recommendation = 'Please seek immediate support from a mental health professional.';
+  } else if (totalScore >= 15) {
+    severity = 'moderately severe';
+    recommendation = 'We strongly recommend speaking with a licensed counselor or therapist.';
+  } else if (totalScore >= 10) {
+    severity = 'moderate';
+    recommendation = 'Consider speaking with a mental health professional.';
+  } else if (totalScore >= 5) {
+    severity = 'mild';
+    recommendation = 'Monitor your mood and practice self-care strategies.';
+  }
+  if (q9Value > 0) {
+    recommendation = 'Because you reported thoughts of self-harm or being better off dead, please reach out to 988 (call or text) or 911 right away, and speak with a counselor.';
+  }
+  return {
+    totalScore,
+    maxScore: 27,
+    severity,
+    recommendation,
+    requiresImmediateAttention: totalScore >= 20 || q9Value > 0
+  };
+};
+
+const scoreGAD7 = (responses) => {
+  const values = Object.values(responses || {}).map((v) => Number(v) || 0);
+  const totalScore = values.reduce((sum, v) => sum + v, 0);
+  let severity = 'minimal';
+  let recommendation = 'Continue healthy stress-management habits.';
+  if (totalScore >= 15) {
+    severity = 'severe';
+    recommendation = 'Please speak with a mental health professional soon.';
+  } else if (totalScore >= 10) {
+    severity = 'moderate';
+    recommendation = 'Consider speaking with a counselor or therapist.';
+  } else if (totalScore >= 5) {
+    severity = 'mild';
+    recommendation = 'Try relaxation and mindfulness exercises.';
+  }
+  return {
+    totalScore,
+    maxScore: 21,
+    severity,
+    recommendation,
+    requiresImmediateAttention: totalScore >= 15
+  };
+};
 
 /**
  * AI Chatbot System for Mental Health Support
@@ -258,6 +381,9 @@ class ConversationState {
       timestamp: new Date(),
       intent: !isUser ? null : this.detectIntent(message)
     });
+    if (this.conversationHistory.length > 50) {
+      this.conversationHistory = this.conversationHistory.slice(-50);
+    }
   }
 
   detectIntent(message) {
@@ -309,27 +435,37 @@ class AIChatbot {
    */
   async generateAIResponse(message, session, user) {
     try {
-      const sessionId = session._id.toString();
+      const rawText = typeof message === 'string'
+        ? message
+        : (message?.message ?? message?.content?.text ?? '');
+      const messageText = typeof rawText === 'string' ? rawText.trim() : '';
+
+      if (!messageText) {
+        return this.generateGeneralSupportResponse(null, '');
+      }
+
+      const sessionId = session?._id?.toString() || 'default';
+      const safeUser = user || {};
       let conversation = this.conversations.get(sessionId);
-      
+
       if (!conversation) {
         conversation = new ConversationState();
         conversation.userProfile = {
-          isAnonymous: !!user.anonymousId,
-          role: user.role,
-          preferences: user.preferences || {}
+          isAnonymous: !!safeUser.anonymousId,
+          role: safeUser.role,
+          preferences: safeUser.preferences || {}
         };
         this.conversations.set(sessionId, conversation);
       }
 
-      conversation.addMessage(message.message, true);
-      
-      const intent = conversation.detectIntent(message.message);
-      let response = await this.generateAIEnhancedResponse(intent, conversation, message.message);
-      
+      conversation.addMessage(messageText, true);
+
+      const intent = conversation.detectIntent(messageText);
+      const response = await this.generateAIEnhancedResponse(intent, conversation, messageText);
+
       // Check if we need to escalate
-      const shouldEscalate = await this.checkEscalationNeeds(intent, conversation, message.message);
-      
+      const shouldEscalate = await this.checkEscalationNeeds(intent, conversation, messageText);
+
       if (shouldEscalate) {
         response.escalate = true;
         response.escalationReason = shouldEscalate.reason;
@@ -337,7 +473,7 @@ class AIChatbot {
       }
 
       conversation.addMessage(response.content.text, false);
-      
+
       return response;
     } catch (error) {
       console.error('Error generating AI response:', error);
@@ -346,88 +482,82 @@ class AIChatbot {
   }
 
   /**
-   * Generate AI-enhanced response using Azure OpenAI
+   * Generate AI-enhanced response using Groq LLM with PII redaction and output guardrails
    */
   async generateAIEnhancedResponse(intent, conversation, messageText) {
     if (!groqClient) {
-      // Fallback to rule-based response if Groq is not available
       return this.generateResponse(intent, conversation, messageText);
     }
 
     try {
       const { intent: intentType, confidence } = intent;
-      
+
       // For crisis situations, always use immediate rule-based responses
       if (intentType === 'crisis') {
         return this.generateCrisisResponse(conversation, messageText);
       }
 
-      // Build context for Azure OpenAI
-      const systemPrompt = this.buildSystemPrompt(intentType, conversation);
-      const userContext = this.buildUserContext(conversation, messageText);
+      // Build system prompt with non-PII session context (no duplicated user message)
+      const systemPrompt = `${this.buildSystemPrompt(intentType, conversation)}\n${this.buildUserContext(conversation)}`.trim();
 
       const messages = [
         {
-          role: "system",
+          role: 'system',
           content: systemPrompt
-        },
-        {
-          role: "user", 
-          content: userContext
         }
       ];
 
-      // Add recent conversation history for context
-      const recentHistory = conversation.conversationHistory.slice(-4);
-      for (const historyItem of recentHistory) {
-        if (historyItem.isUser) {
-          messages.push({
-            role: "user",
-            content: historyItem.message
-          });
-        } else {
-          messages.push({
-            role: "assistant", 
-            content: historyItem.message
-          });
-        }
+      // Add prior conversation history (excluding the just-added current user message)
+      const priorHistory = conversation.conversationHistory.slice(-5, -1);
+      for (const historyItem of priorHistory) {
+        messages.push({
+          role: historyItem.isUser ? 'user' : 'assistant',
+          content: redactPII(historyItem.message)
+        });
       }
+
+      // Add the current user message exactly once, with PII redacted
+      messages.push({
+        role: 'user',
+        content: redactPII(messageText)
+      });
 
       const response = await groqClient.chat.completions.create({
         model: process.env.GROQ_MODEL || 'llama-3.1-8b-instant',
-        messages: messages,
+        messages,
         max_tokens: 300,
         temperature: 0.7,
         top_p: 0.9
       });
 
       const aiResponse = response.choices[0]?.message?.content;
-      
-      if (!aiResponse) {
+      const validated = validateAIOutput(aiResponse, {
+        isCrisis: intentType === 'crisis',
+        originalMessage: messageText
+      });
+
+      if (!validated.safe) {
         return this.generateResponse(intent, conversation, messageText);
       }
 
-      // Check if the AI response needs crisis escalation
-      const needsEscalation = this.checkResponseForEscalation(aiResponse, messageText);
+      const needsEscalation = this.checkResponseForEscalation(validated.text, messageText);
 
       return {
         content: {
-          text: aiResponse,
+          text: validated.text,
           type: 'ai-enhanced'
         },
         metadata: {
           intent: intentType,
-          confidence: confidence,
+          confidence,
           aiGenerated: true,
-          model: 'azure-openai',
+          model: process.env.GROQ_MODEL || 'llama-3.1-8b-instant',
           escalate: needsEscalation,
           timestamp: new Date()
         }
       };
-
     } catch (error) {
-      console.error('Azure OpenAI API error:', error);
-      // Fallback to rule-based response
+      console.error('Groq AI API error:', error.message);
       return this.generateResponse(intent, conversation, messageText);
     }
   }
@@ -466,20 +596,20 @@ class AIChatbot {
   }
 
   /**
-   * Build user context for Azure OpenAI
+   * Build non-PII session context notes for LLM system prompt
    */
-  buildUserContext(conversation, messageText) {
-    let context = `User message: "${messageText}"`;
-    
+  buildUserContext(conversation) {
+    const notes = [];
+
     if (conversation.userProfile.isAnonymous) {
-      context += "\nNote: This user is anonymous and may need extra reassurance about privacy.";
-    }
-    
-    if (conversation.escalationFlags.length > 0) {
-      context += "\nNote: This user has previously indicated distress. Be extra supportive.";
+      notes.push('Note: This user is anonymous and may need extra reassurance about privacy.');
     }
 
-    return context;
+    if (conversation.escalationFlags.length > 0) {
+      notes.push('Note: This user has previously indicated distress. Be extra supportive.');
+    }
+
+    return notes.join('\n');
   }
 
   /**
@@ -615,7 +745,7 @@ class AIChatbot {
    */
   continueAssessment(conversation, messageText) {
     const assessmentType = conversation.currentAssessment;
-    const questions = assessmentType === 'phq9' ? PHQ9_QUESTIONS : GAD7_QUESTIONS;
+    const questions = assessmentType === 'phq9' ? INTERNAL_PHQ9_QUESTIONS : INTERNAL_GAD7_QUESTIONS;
     const currentQuestionIndex = Object.keys(conversation.assessmentResponses).length;
     
     // Parse user response for previous question
@@ -668,9 +798,9 @@ class AIChatbot {
     try {
       let results;
       if (assessmentType === 'phq9') {
-        results = calculatePHQ9Score(responses);
+        results = scorePHQ9(responses);
       } else if (assessmentType === 'gad7') {
-        results = calculateGAD7Score(responses);
+        results = scoreGAD7(responses);
       }
 
       const severityText = {
@@ -949,9 +1079,12 @@ class AIChatbot {
 const aiChatbot = new AIChatbot();
 
 // Clean up old conversations every hour
-setInterval(() => {
+const cleanupInterval = setInterval(() => {
   aiChatbot.cleanupOldConversations();
 }, 60 * 60 * 1000);
+if (typeof cleanupInterval.unref === 'function') {
+  cleanupInterval.unref();
+}
 
 // Also export the main aiChatbot instance as default
 // module.exports = aiChatbot;
@@ -970,14 +1103,15 @@ const INTENT_PATTERNS = {
 };
 
 // Simple Groq AI chat function for direct use
-const generateAzureOpenAIResponse = async (userMessage, context = {}) => {
+const generateAzureOpenAIResponse = async (userMessage) => {
   if (!groqClient) {
     throw new Error('Groq client not initialized');
   }
 
   try {
-    const intent = analyzeIntent(userMessage);
-    
+    const safeText = redactPII(typeof userMessage === 'string' ? userMessage : '');
+    const intent = analyzeIntent(safeText);
+
     const systemPrompt = `You are a compassionate AI mental health support assistant. 
     Provide empathetic, supportive responses that validate feelings and offer hope.
     Keep responses concise (2-3 sentences) and appropriate for someone seeking mental health support.
@@ -986,47 +1120,50 @@ const generateAzureOpenAIResponse = async (userMessage, context = {}) => {
 
     const messages = [
       {
-        role: "system",
+        role: 'system',
         content: systemPrompt
       },
       {
-        role: "user",
-        content: userMessage
+        role: 'user',
+        content: safeText
       }
     ];
 
     const response = await groqClient.chat.completions.create({
       model: process.env.GROQ_MODEL || 'llama-3.1-8b-instant',
-      messages: messages,
+      messages,
       max_tokens: 200,
       temperature: 0.7,
       top_p: 0.9
     });
 
     const aiResponse = response.choices[0]?.message?.content;
-    
-    if (!aiResponse) {
-      throw new Error('No response from Groq');
+    const validated = validateAIOutput(aiResponse, {
+      isCrisis: intent === 'crisis',
+      originalMessage: safeText
+    });
+
+    if (!validated.safe) {
+      throw new Error('Unsafe or empty response from Groq');
     }
 
     return {
-      response: aiResponse,
-      intent: intent,
+      response: validated.text,
+      intent,
       metadata: {
-        model: 'azure-openai',
+        model: process.env.GROQ_MODEL || 'llama-3.1-8b-instant',
         timestamp: new Date()
       }
     };
-
   } catch (error) {
-    console.error('Azure OpenAI error:', error);
+    console.error('Groq AI error:', error.message);
     throw error;
   }
 };
 
 // Analyze message intent
 const analyzeIntent = (message) => {
-  const text = message.toLowerCase();
+  const text = typeof message === 'string' ? message.toLowerCase() : '';
   
   // Check for crisis indicators first (highest priority)
   if (INTENT_PATTERNS.crisis.test(text)) {
@@ -1073,65 +1210,27 @@ const getTimeOfDay = () => {
 };
 
 // Check if AI should respond to a message
-const shouldRespondToMessage = (message, sessionParticipants) => {
-  const text = message.content.text.toLowerCase();
-  
-  // Respond if:
-  // 1. Message contains AI trigger words
-  // 2. It's a crisis situation
-  // 3. User is alone in session
-  // 4. Message asks for help/support
-  
+const shouldRespondToMessage = (message, sessionParticipants = []) => {
+  const rawText = typeof message === 'string'
+    ? message
+    : (message?.message ?? message?.content?.text ?? '');
+  const text = typeof rawText === 'string' ? rawText.toLowerCase() : '';
+
   const aiTriggers = /\b(bot|ai|help|support|anyone there|hello|hi)\b/i;
   const crisisIndicators = INTENT_PATTERNS.crisis;
   const helpRequest = /\b(help|support|talk|listen|anyone)\b/i;
-  
-  const isAloneInSession = sessionParticipants.length <= 1;
+
+  const isAloneInSession = !Array.isArray(sessionParticipants) || sessionParticipants.length <= 1;
   const hasTriggerWords = aiTriggers.test(text);
   const isCrisis = crisisIndicators.test(text);
   const isHelpRequest = helpRequest.test(text);
-  
+
   return isAloneInSession || hasTriggerWords || isCrisis || isHelpRequest;
 };
 
-// Generate contextual AI response
-const generateAIResponse = async (userMessage, session, user) => {
-  try {
-    const intent = analyzeIntent(userMessage.content.text);
-    const response = generateResponse(intent, userMessage.content.text);
-    
-    // Create AI response message
-    const aiMessage = {
-      session: session._id,
-      sender: user._id, // In production, this would be an AI bot user
-      content: {
-        text: response,
-        type: 'ai-response'
-      },
-      metadata: {
-        aiGenerated: true,
-        intent: intent,
-        confidence: getConfidenceScore(intent, userMessage.content.text)
-      }
-    };
-    
-    return aiMessage;
-  } catch (error) {
-    console.error('Error generating AI response:', error);
-    return {
-      session: session._id,
-      sender: user._id,
-      content: {
-        text: "I'm having trouble responding right now, but I want you to know that your feelings matter. Consider reaching out to a counselor for personalized support.",
-        type: 'ai-response'
-      },
-      metadata: {
-        aiGenerated: true,
-        intent: 'error',
-        confidence: 1.0
-      }
-    };
-  }
+// Canonical generateAIResponse delegating to AIChatbot instance (supports message.message and legacy message.content.text)
+const generateAIResponse = (userMessage, session, user) => {
+  return aiChatbot.generateAIResponse(userMessage, session, user);
 };
 
 // Calculate confidence score for intent detection
@@ -1175,6 +1274,8 @@ module.exports = {
   generateAzureOpenAIResponse,
   shouldRespondToMessage,
   getMentalHealthResources,
+  redactPII,
+  validateAIOutput,
   SUPPORTIVE_RESPONSES,
   INTENT_PATTERNS,
   aiChatbot

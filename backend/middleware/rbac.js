@@ -222,6 +222,7 @@ const requireSessionAccess = async (req, res, next) => {
   }
 
   try {
+    const mongoose = require('mongoose');
     const sessionId = req.params.sessionId || req.body.sessionId;
     
     if (!sessionId) {
@@ -229,6 +230,14 @@ const requireSessionAccess = async (req, res, next) => {
         success: false,
         message: 'Session ID is required',
         error: 'MISSING_SESSION_ID'
+      });
+    }
+
+    if (!mongoose.Types.ObjectId.isValid(sessionId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid session ID',
+        error: 'INVALID_SESSION_ID'
       });
     }
 
@@ -246,14 +255,13 @@ const requireSessionAccess = async (req, res, next) => {
     const userId = req.user._id.toString();
     const userRole = req.user.role;
 
-    // Check if user is a participant
-    const isPatient = session.patientId && session.patientId.toString() === userId;
-    const isHelper = session.helperId && session.helperId.toString() === userId;
-    
-    // Check if user has elevated role (counselor/admin can access any session)
-    const hasElevatedAccess = ['counselor', 'admin'].includes(userRole);
+    // Check if user is the session patient, assigned helper, or admin
+    // (Unassigned counselors cannot arbitrarily access private sessions)
+    const isPatient = Boolean(session.patientId && session.patientId.toString() === userId);
+    const isHelper = Boolean(session.helperId && session.helperId.toString() === userId);
+    const isAdmin = userRole === 'admin';
 
-    if (!isPatient && !isHelper && !hasElevatedAccess) {
+    if (!isPatient && !isHelper && !isAdmin) {
       return res.status(403).json({
         success: false,
         message: 'Access denied. You are not authorized to access this session.',

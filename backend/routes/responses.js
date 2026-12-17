@@ -1,11 +1,16 @@
 const express = require('express');
 const router = express.Router();
 const { v4: uuidv4 } = require('uuid');
+const { param } = require('express-validator');
 const Response = require('../models/Response');
 const Questionnaire = require('../models/Questionnaire');
 const { authenticateToken } = require('../middleware/auth');
 const { validateRequest, responseValidation } = require('../utils/validation');
 const { ScorerFactory } = require('../utils/psychologicalScoring');
+const crisisDetection = require('../utils/crisisDetection');
+
+const ALLOWED_QUESTIONNAIRE_TYPES = ['PHQ-9', 'GAD-7', 'GHQ-12', 'GHQ-28'];
+const ALLOWED_RESPONSE_STATUSES = ['in_progress', 'completed', 'abandoned'];
 
 /**
  * @route   POST /api/responses/start
@@ -139,7 +144,7 @@ router.post('/submit-answer',
         status: 'in_progress'
       }).populate('questionnaireId');
 
-      if (!response) {
+      if (!response || !response.questionnaireId) {
         return res.status(404).json({
           success: false,
           message: 'Active response session not found'
@@ -235,7 +240,7 @@ router.post('/complete',
         status: 'in_progress'
       }).populate('questionnaireId');
 
-      if (!response) {
+      if (!response || !response.questionnaireId) {
         return res.status(404).json({
           success: false,
           message: 'Active response session not found'
@@ -265,6 +270,53 @@ router.post('/complete',
 
       await response.save();
 
+      // Trigger crisis alert & notifications if suicidal ideation is detected
+      const savedRiskFlags = response.result?.riskFlags || [];
+      const suicidalIdeationFlag = savedRiskFlags.find(
+        flag => flag.type === 'suicidal_ideation' && flag.triggered
+      );
+
+      if (suicidalIdeationFlag) {
+        try {
+          const alertSeverity = suicidalIdeationFlag.severity === 'critical' ? 'critical' : 'high';
+          const alert = await crisisDetection.createCrisisAlert(
+            null,
+            userId,
+            null,
+            {
+              severity: alertSeverity,
+              keywords: [{ keyword: `${response.questionnaireType} Q${suicidalIdeationFlag.questionNumber || 9} suicidal ideation` }],
+              confidence: alertSeverity === 'critical' ? 0.95 : 0.8
+            }
+          );
+
+          if (typeof crisisDetection.sendEmergencyNotifications === 'function') {
+            await crisisDetection.sendEmergencyNotifications(alert);
+          }
+
+          if (alertSeverity === 'critical' && typeof crisisDetection.createCriticalCounselorRequest === 'function') {
+            await crisisDetection.createCriticalCounselorRequest(alert);
+          }
+
+          const io = req.app?.get?.('io');
+          if (io) {
+            io.to('crisis_responders').emit('crisis-alert', {
+              alert: {
+                _id: alert._id,
+                severity: alert.severity,
+                user: alert.user?._id || userId,
+                source: 'questionnaire_response',
+                questionnaireType: response.questionnaireType,
+                confidence: alert.triggerContent?.confidence
+              },
+              timestamp: new Date()
+            });
+          }
+        } catch (crisisError) {
+          console.error('Error triggering crisis alert for questionnaire response:', crisisError);
+        }
+      }
+
       res.status(200).json({
         success: true,
         message: 'Questionnaire completed successfully',
@@ -277,12 +329,14 @@ router.post('/complete',
             completedAt: response.completedAt,
             timeToComplete: response.timeToComplete,
             result: {
-              totalScore: results.totalScore,
-              maxPossibleScore: results.maxPossibleScore,
-              percentageScore: results.percentageScore,
-              severityLevel: results.severityLevel,
-              categoryScores: results.categoryScores,
-              riskFlags: results.riskFlags.map(flag => ({
+              totalScore: response.result.totalScore,
+              maxPossibleScore: response.result.maxPossibleScore,
+              percentageScore: response.result.percentageScore,
+              ...(response.result.binaryScore !== undefined ? { binaryScore: response.result.binaryScore } : {}),
+              ...(response.result.maxBinaryScore !== undefined ? { maxBinaryScore: response.result.maxBinaryScore } : {}),
+              severityLevel: response.result.severityLevel,
+              categoryScores: response.result.categoryScores,
+              riskFlags: savedRiskFlags.map(flag => ({
                 type: flag.type,
                 triggered: flag.triggered,
                 severity: flag.severity || 'moderate'
@@ -309,40 +363,45 @@ router.post('/complete',
  * @desc    Get current response session status
  * @access  Authenticated users
  */
-router.get('/session/:sessionId', authenticateToken, async (req, res) => {
-  try {
-    const { sessionId } = req.params;
-    const userId = req.user.id;
+router.get('/session/:sessionId',
+  authenticateToken,
+  [param('sessionId').isUUID(4).withMessage('Invalid session ID')],
+  validateRequest,
+  async (req, res) => {
+    try {
+      const { sessionId } = req.params;
+      const userId = req.user.id;
 
-    const response = await Response.findOne({
-      sessionId,
-      userId
-    }).populate('questionnaireId', 'name type questions.questionNumber questions.questionText');
+      const response = await Response.findOne({
+        sessionId,
+        userId
+      }).populate('questionnaireId', 'name type questions.questionNumber questions.questionText');
 
-    if (!response) {
-      return res.status(404).json({
-        success: false,
-        message: 'Response session not found'
-      });
-    }
+      if (!response) {
+        return res.status(404).json({
+          success: false,
+          message: 'Response session not found'
+        });
+      }
 
-    const responseData = {
-      id: response._id,
-      sessionId: response.sessionId,
-      questionnaireType: response.questionnaireType,
-      questionnaireName: response.questionnaireId.name,
-      status: response.status,
-      completedAnswers: response.answers.length,
-      totalQuestions: response.questionnaireId.questions.length,
-      startedAt: response.startedAt,
-      completedAt: response.completedAt,
-      answers: response.answers.map(answer => ({
-        questionNumber: answer.questionNumber,
-        selectedValue: answer.selectedValue,
-        selectedText: answer.selectedText,
-        responseTime: answer.responseTime
-      }))
-    };
+      const responseData = {
+        id: response._id,
+        sessionId: response.sessionId,
+        questionnaireType: response.questionnaireType,
+        questionnaireName: response.questionnaireId?.name || response.questionnaireType,
+        status: response.status,
+        completedAnswers: response.answers.length,
+        totalQuestions: response.questionnaireId?.questions?.length || response.answers.length,
+        startedAt: response.startedAt,
+        completedAt: response.completedAt,
+        timeToComplete: response.timeToComplete,
+        answers: response.answers.map(answer => ({
+          questionNumber: answer.questionNumber,
+          selectedValue: answer.selectedValue,
+          selectedText: answer.selectedText,
+          responseTime: answer.responseTime
+        }))
+      };
 
     // Include results if completed
     if (response.status === 'completed' && response.result) {
@@ -361,15 +420,16 @@ router.get('/session/:sessionId', authenticateToken, async (req, res) => {
       data: { response: responseData }
     });
 
-  } catch (error) {
-    console.error('Error fetching response session:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to fetch response session',
-      error: process.env.NODE_ENV === 'development' ? error.message : undefined
-    });
+    } catch (error) {
+      console.error('Error fetching response session:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch response session',
+        error: process.env.NODE_ENV === 'development' ? error.message : undefined
+      });
+    }
   }
-});
+);
 
 /**
  * @route   POST /api/responses/abandon
@@ -431,24 +491,39 @@ router.post('/abandon',
 router.get('/user/history', authenticateToken, async (req, res) => {
   try {
     const userId = req.user.id;
-    const { 
-      questionnaireType, 
-      limit = 10, 
+    const {
+      questionnaireType,
+      limit = 10,
       page = 1,
       status = 'completed'
     } = req.query;
 
+    if (typeof status !== 'string' || !ALLOWED_RESPONSE_STATUSES.includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid status filter'
+      });
+    }
+
     const filter = { userId, status };
-    if (questionnaireType) {
+    if (questionnaireType !== undefined) {
+      if (typeof questionnaireType !== 'string' || !ALLOWED_QUESTIONNAIRE_TYPES.includes(questionnaireType)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid questionnaireType filter'
+        });
+      }
       filter.questionnaireType = questionnaireType;
     }
 
-    const skip = (parseInt(page) - 1) * parseInt(limit);
-    
+    const parsedLimit = Math.min(100, Math.max(1, parseInt(limit, 10) || 10));
+    const parsedPage = Math.max(1, parseInt(page, 10) || 1);
+    const skip = (parsedPage - 1) * parsedLimit;
+
     const responses = await Response.find(filter)
       .populate('questionnaireId', 'name type description')
       .sort({ completedAt: -1 })
-      .limit(parseInt(limit))
+      .limit(parsedLimit)
       .skip(skip);
 
     const total = await Response.countDocuments(filter);
@@ -456,13 +531,18 @@ router.get('/user/history', authenticateToken, async (req, res) => {
     const responseData = responses.map(response => ({
       id: response._id,
       sessionId: response.sessionId,
-      questionnaire: {
+      questionnaire: response.questionnaireId ? {
         id: response.questionnaireId._id,
         name: response.questionnaireId.name,
         type: response.questionnaireId.type
+      } : {
+        id: null,
+        name: response.questionnaireType,
+        type: response.questionnaireType
       },
       status: response.status,
       completedAt: response.completedAt,
+      timeToComplete: response.timeToComplete,
       result: response.result ? {
         totalScore: response.result.totalScore,
         maxPossibleScore: response.result.maxPossibleScore,
@@ -479,8 +559,8 @@ router.get('/user/history', authenticateToken, async (req, res) => {
       data: {
         responses: responseData,
         pagination: {
-          current: parseInt(page),
-          total: Math.ceil(total / parseInt(limit)),
+          current: parsedPage,
+          total: Math.ceil(total / parsedLimit),
           count: responseData.length,
           totalResponses: total
         }

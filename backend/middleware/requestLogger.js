@@ -3,6 +3,7 @@
  * Comprehensive logging for API requests, user actions, and system events
  */
 
+const crypto = require('crypto');
 const winston = require('winston');
 const morgan = require('morgan');
 
@@ -79,32 +80,51 @@ const crisisLogger = winston.createLogger({
 });
 
 /**
- * Sanitize sensitive data for logging
+ * Normalized sensitive & PHI field names (case-insensitive, ignoring '-' and '_')
  */
-const sanitizeData = (data) => {
+const SENSITIVE_FIELDS = new Set([
+  'password', 'currentpassword', 'newpassword', 'confirmpassword', 'passwordhash',
+  'token', 'accesstoken', 'refreshtoken', 'refreshtokenhash', 'idtoken',
+  'authorization', 'cookie', 'setcookie', 'xauthtoken', 'xapikey', 'apikey',
+  'secret', 'privatekey', 'publickey', 'sessionid', 'jwt',
+  // PII & PHI fields
+  'email', 'phone', 'phonenumber', 'firstname', 'lastname', 'fullname', 'name',
+  'dob', 'dateofbirth', 'address', 'ssn',
+  'message', 'content', 'text', 'sessionnotes', 'notes', 'description',
+  'triggercontent', 'responses', 'answers', 'feedback', 'emergencycontacts'
+]);
+
+/**
+ * Sanitize sensitive data for logging (case-insensitive, array-preserving, circular-safe)
+ */
+const sanitizeData = (data, seen = new WeakSet()) => {
   if (!data || typeof data !== 'object') return data;
-  
-  const sensitiveFields = [
-    'password', 'token', 'refresh_token', 'authorization',
-    'cookie', 'x-auth-token', 'x-api-key', 'secret',
-    'privateKey', 'publicKey', 'sessionId', 'jwt'
-  ];
-  
-  const sanitized = { ...data };
-  
-  for (const field of sensitiveFields) {
-    if (sanitized[field]) {
-      sanitized[field] = '[REDACTED]';
+  if (data instanceof Date || data instanceof RegExp) return data;
+  if (Buffer.isBuffer(data)) return '[BUFFER]';
+
+  if (seen.has(data)) {
+    return '[Circular]';
+  }
+  seen.add(data);
+
+  if (Array.isArray(data)) {
+    return data.map(item => sanitizeData(item, seen));
+  }
+
+  const source = typeof data.toObject === 'function' ? data.toObject() : data;
+  const sanitized = {};
+
+  for (const [key, value] of Object.entries(source)) {
+    const normalizedKey = key.toLowerCase().replace(/[-_]/g, '');
+    if (SENSITIVE_FIELDS.has(normalizedKey)) {
+      sanitized[key] = '[REDACTED]';
+    } else if (value && typeof value === 'object') {
+      sanitized[key] = sanitizeData(value, seen);
+    } else {
+      sanitized[key] = value;
     }
   }
-  
-  // Handle nested objects
-  for (const [key, value] of Object.entries(sanitized)) {
-    if (typeof value === 'object' && value !== null) {
-      sanitized[key] = sanitizeData(value);
-    }
-  }
-  
+
   return sanitized;
 };
 
@@ -161,13 +181,19 @@ const requestLogger = (req, res, next) => {
     userInfo: extractUserInfo(req),
     sessionInfo: extractSessionInfo(req),
     timestamp: new Date(),
-    requestId: req.id || `req_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`
+    requestId: req.id || `req_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`
   };
   
   // Don't log body for sensitive endpoints or large payloads
-  const sensitiveEndpoints = ['/api/auth/login', '/api/auth/register', '/api/messages'];
-  const shouldLogBody = !sensitiveEndpoints.some(endpoint => req.path.includes(endpoint)) 
-                       && req.get('content-length') < 10000;
+  const sensitiveEndpoints = [
+    '/api/auth', '/api/messages', '/api/ai', '/api/chatbot',
+    '/api/notes', '/api/assessment', '/api/responses', '/api/crisis', '/api/urgent'
+  ];
+  const contentLengthHeader = req.get('content-length');
+  const contentLength = contentLengthHeader !== undefined ? Number.parseInt(contentLengthHeader, 10) : 0;
+  const shouldLogBody = !sensitiveEndpoints.some(endpoint => req.path.includes(endpoint))
+                       && Number.isFinite(contentLength)
+                       && contentLength < 10000;
   
   if (shouldLogBody && req.body) {
     requestInfo.body = sanitizeData(req.body);
@@ -440,9 +466,9 @@ const auditTrail = (action) => {
 };
 
 /**
- * Error logging (used by error handler)
+ * Error logging middleware (and standalone helper when called without res/next)
  */
-const logError = (error, req) => {
+const logError = (error, req, res, next) => {
   const errorEvent = {
     type: 'ERROR',
     error: {
@@ -451,21 +477,25 @@ const logError = (error, req) => {
       statusCode: error.statusCode,
       errorCode: error.errorCode
     },
-    userInfo: extractUserInfo(req),
-    sessionInfo: extractSessionInfo(req),
-    request: {
+    userInfo: req ? extractUserInfo(req) : undefined,
+    sessionInfo: req ? extractSessionInfo(req) : undefined,
+    request: req ? {
       method: req.method,
       url: req.originalUrl,
       headers: sanitizeData(req.headers),
       query: sanitizeData(req.query)
-    },
+    } : undefined,
     timestamp: new Date()
   };
-  
-  if (error.statusCode >= 500) {
+
+  if ((error.statusCode || 500) >= 500) {
     logger.error('Server error', errorEvent);
   } else {
     logger.warn('Client error', errorEvent);
+  }
+
+  if (typeof next === 'function') {
+    next(error);
   }
 };
 

@@ -3,9 +3,11 @@
  * Automated counselor notification with priority-based routing
  */
 
-const { User, Session, CrisisAlert } = require('../models');
+const { User, Session, CrisisAlert, Message } = require('../models');
 const { analyzeAdvancedCrisis, calculateSessionPriority } = require('./advancedCrisisDetection');
-const NotificationService = require('./notificationService');
+
+const VALID_ALERT_SEVERITIES = new Set(['low', 'medium', 'high', 'critical']);
+const RISK_RANK = { minimal: 0, low: 1, medium: 2, high: 3, critical: 4 };
 
 class AutoAlertSystem {
   constructor(io) {
@@ -13,81 +15,88 @@ class AutoAlertSystem {
     this.activeAlerts = new Map();
     this.counselorQueues = new Map();
     this.escalationTimers = new Map();
-    
+    this.staggerTimers = new Map();
+    this.monitoringIntervals = new Map();
+
     // Initialize counselor availability tracking
     this.initializeCounselorTracking();
   }
-  
+
   /**
    * Initialize counselor availability tracking
    */
   async initializeCounselorTracking() {
     try {
-      const counselors = await User.find({ 
-        role: { $in: ['counselor', 'therapist', 'crisis_counselor'] },
-        isActive: true 
-      });
-      
+      const counselors = await User.find({
+        role: { $in: ['counselor', 'admin'] },
+        isActive: true
+      }).select('username role isOnline lastActive preferences');
+
       counselors.forEach(counselor => {
         this.counselorQueues.set(counselor._id.toString(), {
           id: counselor._id,
-          name: counselor.name,
+          name: counselor.username,
           role: counselor.role,
-          specializations: counselor.specializations || [],
+          specializations: [],
           currentLoad: 0,
-          maxCapacity: counselor.maxSessionCapacity || 5,
-          isAvailable: counselor.availability?.isOnline || false,
-          lastActivity: counselor.lastActivity || new Date(),
+          maxCapacity: 5,
+          isAvailable: Boolean(counselor.isOnline),
+          lastActivity: counselor.lastActive || new Date(),
           currentSessions: [],
-          crisisExperience: counselor.crisisExperience || 'beginner',
-          responseTime: counselor.averageResponseTime || 300, // seconds
-          rating: counselor.rating || 4.0,
-          languages: counselor.languages || ['en']
+          crisisExperience: counselor.role === 'admin' ? 'advanced' : 'intermediate',
+          responseTime: 300,
+          rating: 4.5,
+          languages: ['en']
         });
       });
-      
+
       console.log(`Initialized tracking for ${counselors.length} counselors`);
     } catch (error) {
-      console.error('Error initializing counselor tracking:', error);
+      console.error('Error initializing counselor tracking:', error.message);
     }
   }
-  
+
   /**
    * Main crisis alert processing function
    */
-  async processCrisisAlert(messageData, userProfile) {
+  async processCrisisAlert(messageData = {}, userProfile = {}) {
     try {
+      const messageText = typeof messageData.message === 'string'
+        ? messageData.message
+        : (messageData.content?.text || messageData.content || '');
+
       // Analyze crisis severity
-      const crisisAnalysis = analyzeAdvancedCrisis(messageData.content, userProfile.history);
-      
+      const crisisAnalysis = analyzeAdvancedCrisis(messageText, userProfile.history);
+
       if (!crisisAnalysis.requiresImmediate) {
         return { alertTriggered: false, analysis: crisisAnalysis };
       }
-      
+
       // Calculate session priority
       const sessionPriority = calculateSessionPriority(crisisAnalysis, userProfile);
-      
+
       // Create crisis alert record
       const crisisAlert = await this.createCrisisAlert({
         userId: userProfile._id,
         messageId: messageData._id,
         sessionId: messageData.sessionId,
+        text: messageText,
         analysis: crisisAnalysis,
         priority: sessionPriority,
         triggeredAt: new Date()
       });
-      
+
       // Find and notify appropriate counselors
       const notificationResult = await this.notifyCounselors(crisisAlert, crisisAnalysis, sessionPriority);
-      
+
       // Set up escalation if needed
       if (crisisAnalysis.riskLevel === 'critical') {
         this.setupEscalation(crisisAlert);
       }
-      
+
       // Start monitoring
-      this.startCrisisMonitoring(crisisAlert);
-      
+      this.startCrisisMonitoring(crisisAlert, crisisAnalysis);
+
       return {
         alertTriggered: true,
         crisisAlert,
@@ -95,185 +104,187 @@ class AutoAlertSystem {
         priority: sessionPriority,
         notifications: notificationResult
       };
-      
     } catch (error) {
-      console.error('Error processing crisis alert:', error);
+      console.error('Error processing crisis alert:', error.message);
       throw error;
     }
   }
-  
+
   /**
-   * Create crisis alert record
+   * Create crisis alert record using canonical CrisisAlert schema
    */
   async createCrisisAlert(alertData) {
     try {
+      const severity = VALID_ALERT_SEVERITIES.has(alertData.analysis?.riskLevel)
+        ? alertData.analysis.riskLevel
+        : 'low';
+
+      const categories = Object.keys(alertData.analysis?.categoryScores || {})
+        .filter(cat => (alertData.analysis.categoryScores[cat]?.score || 0) > 0);
+
       const crisisAlert = new CrisisAlert({
         user: alertData.userId,
-        message: alertData.messageId,
-        session: alertData.sessionId,
-        severity: alertData.analysis.riskLevel,
-        confidence: alertData.analysis.confidence,
-        categories: Object.keys(alertData.analysis.categoryScores)
-          .filter(cat => alertData.analysis.categoryScores[cat].score > 0),
-        keywords: alertData.analysis.matchedKeywords.map(k => k.keyword),
-        riskFactors: alertData.analysis.riskFactors,
-        priority: alertData.priority.level,
-        priorityScore: alertData.priority.score,
-        status: 'active',
-        triggeredAt: alertData.triggeredAt,
-        recommendations: alertData.analysis.recommendations
+        message: alertData.messageId || undefined,
+        session: alertData.sessionId || undefined,
+        type: 'ai-detection',
+        severity,
+        status: 'pending',
+        triggerContent: {
+          text: typeof alertData.text === 'string' ? alertData.text.slice(0, 2000) : undefined,
+          keywords: (alertData.analysis?.matchedKeywords || []).map(k => k.keyword),
+          confidence: alertData.analysis?.confidence || 0
+        },
+        metadata: {
+          categories,
+          priority: alertData.priority?.level,
+          priorityScore: alertData.priority?.score,
+          autoGenerated: true
+        }
       });
-      
+
       await crisisAlert.save();
-      this.activeAlerts.set(crisisAlert._id.toString(), crisisAlert);
-      
+      this.activeAlerts.set(crisisAlert._id.toString(), {
+        alert: crisisAlert,
+        analysis: alertData.analysis
+      });
+
       return crisisAlert;
     } catch (error) {
-      console.error('Error creating crisis alert:', error);
+      console.error('Error creating crisis alert:', error.message);
       throw error;
     }
   }
-  
+
   /**
    * Find and notify appropriate counselors
    */
   async notifyCounselors(crisisAlert, crisisAnalysis, sessionPriority) {
     const notifications = [];
-    
+
     try {
-      // Get available counselors sorted by suitability
       const suitableCounselors = await this.findSuitableCounselors(crisisAlert, crisisAnalysis);
-      
+
       if (suitableCounselors.length === 0) {
-        // No counselors available - escalate to emergency protocols
-        return await this.handleNoCounselorsAvailable(crisisAlert);
+        await this.handleNoCounselorsAvailable(crisisAlert);
+        return notifications;
       }
-      
-      // Notify counselors based on priority level
+
       const notificationStrategy = this.getNotificationStrategy(sessionPriority.level);
-      
+      const alertKey = crisisAlert._id.toString();
+
       for (let i = 0; i < Math.min(notificationStrategy.count, suitableCounselors.length); i++) {
         const counselor = suitableCounselors[i];
-        
+
         const notification = await this.sendCounselorNotification(
           counselor,
           crisisAlert,
           crisisAnalysis,
           sessionPriority,
-          i === 0 // isPrimary
+          i === 0
         );
-        
+
         notifications.push(notification);
-        
-        // For critical cases, notify multiple counselors immediately
+
         if (sessionPriority.level === 'emergency' && i < 2) {
           continue;
         }
-        
-        // For other cases, stagger notifications
+
         if (notificationStrategy.staggered && i < suitableCounselors.length - 1) {
-          setTimeout(() => {
-            if (this.activeAlerts.has(crisisAlert._id.toString())) {
-              this.sendCounselorNotification(
-                suitableCounselors[i + 1],
-                crisisAlert,
-                crisisAnalysis,
-                sessionPriority,
-                false
-              );
+          const nextCounselor = suitableCounselors[i + 1];
+          const timer = setTimeout(async () => {
+            try {
+              if (this.activeAlerts.has(alertKey)) {
+                await this.sendCounselorNotification(
+                  nextCounselor,
+                  crisisAlert,
+                  crisisAnalysis,
+                  sessionPriority,
+                  false
+                );
+              }
+            } catch (err) {
+              console.error('Error in staggered counselor notification:', err.message);
             }
           }, notificationStrategy.delay * 1000);
+
+          if (!this.staggerTimers.has(alertKey)) {
+            this.staggerTimers.set(alertKey, []);
+          }
+          this.staggerTimers.get(alertKey).push(timer);
         }
       }
-      
-      // Notify administrators for high-priority cases
+
       if (['emergency', 'urgent'].includes(sessionPriority.level)) {
         await this.notifyAdministrators(crisisAlert, crisisAnalysis);
       }
-      
+
       return notifications;
-      
     } catch (error) {
-      console.error('Error notifying counselors:', error);
+      console.error('Error notifying counselors:', error.message);
       throw error;
     }
   }
-  
+
   /**
    * Find suitable counselors for crisis response
    */
   async findSuitableCounselors(crisisAlert, crisisAnalysis) {
     const availableCounselors = Array.from(this.counselorQueues.values())
-      .filter(counselor => 
-        counselor.isAvailable && 
+      .filter(counselor =>
+        counselor.isAvailable &&
         counselor.currentLoad < counselor.maxCapacity
       );
-    
+
     if (availableCounselors.length === 0) {
       return [];
     }
-    
-    // Score each counselor based on suitability
+
     const scoredCounselors = availableCounselors.map(counselor => {
       let suitabilityScore = 0;
-      
-      // Crisis experience weight (40%)
       const experienceScores = {
-        'expert': 40,
-        'advanced': 30,
-        'intermediate': 20,
-        'beginner': 10
+        expert: 40,
+        advanced: 30,
+        intermediate: 20,
+        beginner: 10
       };
       suitabilityScore += experienceScores[counselor.crisisExperience] || 10;
-      
-      // Current load weight (20%) - lower load is better
+
       const loadScore = ((counselor.maxCapacity - counselor.currentLoad) / counselor.maxCapacity) * 20;
       suitabilityScore += loadScore;
-      
-      // Response time weight (15%) - faster is better
-      const responseScore = Math.max(0, 15 - (counselor.responseTime / 60)); // Convert to minutes
+
+      const responseScore = Math.max(0, 15 - (counselor.responseTime / 60));
       suitabilityScore += responseScore;
-      
-      // Rating weight (15%)
+
       suitabilityScore += (counselor.rating / 5) * 15;
-      
-      // Specialization match weight (10%)
+
       const relevantSpecializations = [
         'crisis_intervention', 'suicide_prevention', 'trauma', 'depression',
         'anxiety', 'substance_abuse', 'self_harm', 'violence_prevention'
       ];
-      
-      const matchingSpecs = counselor.specializations.filter(spec => 
+      const matchingSpecs = counselor.specializations.filter(spec =>
         relevantSpecializations.includes(spec)
       ).length;
       suitabilityScore += (matchingSpecs / relevantSpecializations.length) * 10;
-      
-      // Crisis category specific matching
-      if (crisisAnalysis.categoryScores.suicide.score > 0 && 
+
+      if (crisisAnalysis.categoryScores?.suicide?.score > 0 &&
           counselor.specializations.includes('suicide_prevention')) {
         suitabilityScore += 5;
       }
-      
-      if (crisisAnalysis.categoryScores.violence.score > 0 && 
+      if (crisisAnalysis.categoryScores?.violence?.score > 0 &&
           counselor.specializations.includes('violence_prevention')) {
         suitabilityScore += 5;
       }
-      
-      if (crisisAnalysis.categoryScores.substance.score > 0 && 
+      if (crisisAnalysis.categoryScores?.substance?.score > 0 &&
           counselor.specializations.includes('substance_abuse')) {
         suitabilityScore += 5;
       }
-      
-      return {
-        ...counselor,
-        suitabilityScore
-      };
+
+      return { ...counselor, suitabilityScore };
     });
-    
-    // Sort by suitability score (descending)
+
     return scoredCounselors.sort((a, b) => b.suitabilityScore - a.suitabilityScore);
   }
-  
+
   /**
    * Get notification strategy based on priority
    */
@@ -285,10 +296,10 @@ class AutoAlertSystem {
       normal: { count: 1, staggered: true, delay: 120 },
       low: { count: 1, staggered: true, delay: 300 }
     };
-    
+
     return strategies[priorityLevel] || strategies.normal;
   }
-  
+
   /**
    * Send notification to specific counselor
    */
@@ -301,238 +312,371 @@ class AutoAlertSystem {
         priority: sessionPriority.level,
         isPrimary,
         severity: crisisAnalysis.riskLevel,
-        categories: Object.keys(crisisAnalysis.categoryScores)
-          .filter(cat => crisisAnalysis.categoryScores[cat].score > 0),
+        categories: Object.keys(crisisAnalysis.categoryScores || {})
+          .filter(cat => (crisisAnalysis.categoryScores[cat]?.score || 0) > 0),
         estimatedWaitTime: sessionPriority.estimatedWaitTime,
-        userProfile: {
-          isMinor: crisisAlert.user?.isMinor,
-          hasHistory: crisisAlert.user?.hasHistory,
-          preferredLanguage: crisisAlert.user?.preferredLanguage
-        },
         timestamp: new Date()
       };
-      
-      // Send real-time notification via Socket.IO
-      this.io.to(`counselor_${counselor.id}`).emit('crisis_alert', notification);
-      
-      // Send push notification if counselor has push tokens
+
+      if (this.io && typeof this.io.to === 'function') {
+        this.io.to(`user_${counselor.id}`).emit('crisis_alert', notification);
+        this.io.to('crisis_responders').emit('crisis-alert', notification);
+      }
+
       if (counselor.pushTokens && counselor.pushTokens.length > 0) {
         await this.sendPushNotification(counselor, notification);
       }
-      
-      // Send SMS for critical cases
+
       if (sessionPriority.level === 'emergency' && counselor.phoneNumber) {
         await this.sendSMSNotification(counselor, notification);
       }
-      
-      // Log notification
-      console.log(`Crisis alert sent to counselor ${counselor.name} (${counselor.id})`);
-      
+
+      console.log(`Crisis alert sent to counselor ${counselor.id}`);
       return notification;
-      
     } catch (error) {
-      console.error(`Error sending notification to counselor ${counselor.id}:`, error);
+      console.error(`Error sending notification to counselor ${counselor.id}:`, error.message);
       throw error;
     }
   }
-  
+
+  async sendPushNotification(counselor, notification) {
+    return { delivered: false, reason: 'Push transport not configured', counselorId: counselor.id, alertId: notification.alertId };
+  }
+
+  async sendSMSNotification(counselor, notification) {
+    return { delivered: false, reason: 'SMS transport not configured', counselorId: counselor.id, alertId: notification.alertId };
+  }
+
+  async sendEmailNotification(admin, notification) {
+    return { delivered: false, reason: 'Email transport not configured', adminId: admin._id, alertId: notification.alertId };
+  }
+
   /**
    * Handle case when no counselors are available
    */
   async handleNoCounselorsAvailable(crisisAlert) {
     console.warn(`No counselors available for crisis alert ${crisisAlert._id}`);
-    
-    // Immediately escalate to emergency protocols
+
     await this.escalateToEmergency(crisisAlert, 'no_counselors_available');
-    
-    // Notify all offline counselors
     await this.notifyOfflineCounselors(crisisAlert);
-    
-    // Trigger external emergency response if critical
+
     if (crisisAlert.severity === 'critical') {
       await this.triggerExternalEmergencyResponse(crisisAlert);
     }
-    
+
     return {
       strategy: 'emergency_escalation',
       reason: 'no_counselors_available',
       actions: ['emergency_protocols', 'offline_notifications', 'external_response']
     };
   }
-  
+
+  async escalateToEmergency(crisisAlert, reason) {
+    try {
+      await CrisisAlert.findByIdAndUpdate(crisisAlert._id, {
+        $set: { status: 'in-progress', severity: 'critical' },
+        $inc: { 'metadata.escalationLevel': 1 },
+        $push: {
+          'metadata.escalationHistory': {
+            previousSeverity: crisisAlert.severity,
+            newSeverity: 'critical',
+            reason,
+            escalatedAt: new Date()
+          }
+        }
+      });
+    } catch (error) {
+      console.error('Error escalating to emergency:', error.message);
+    }
+  }
+
+  async notifyOfflineCounselors(crisisAlert) {
+    if (this.io && typeof this.io.to === 'function') {
+      this.io.to('crisis_responders').emit('crisis-alert', {
+        alertId: crisisAlert._id,
+        severity: crisisAlert.severity,
+        reason: 'no_online_counselors',
+        timestamp: new Date()
+      });
+    }
+  }
+
+  async triggerExternalEmergencyResponse(crisisAlert) {
+    if (this.io && typeof this.io.to === 'function') {
+      this.io.to('admin_room').emit('external_emergency_protocol_needed', {
+        alertId: crisisAlert._id,
+        severity: crisisAlert.severity,
+        timestamp: new Date()
+      });
+    }
+  }
+
   /**
    * Notify administrators of high-priority crisis
    */
   async notifyAdministrators(crisisAlert, crisisAnalysis) {
     try {
-      const admins = await User.find({ 
-        role: { $in: ['admin', 'supervisor', 'crisis_manager'] },
-        isActive: true 
-      });
-      
+      const admins = await User.find({
+        role: 'admin',
+        isActive: true
+      }).select('_id preferences');
+
       const adminNotification = {
         type: 'admin_crisis_alert',
         alertId: crisisAlert._id,
         severity: crisisAnalysis.riskLevel,
         userId: crisisAlert.user,
-        categories: Object.keys(crisisAnalysis.categoryScores)
-          .filter(cat => crisisAnalysis.categoryScores[cat].score > 0),
+        categories: Object.keys(crisisAnalysis.categoryScores || {})
+          .filter(cat => (crisisAnalysis.categoryScores[cat]?.score || 0) > 0),
         riskFactors: crisisAnalysis.riskFactors,
         timestamp: new Date()
       };
-      
-      // Send to admin dashboard
-      this.io.to('admin_room').emit('crisis_admin_alert', adminNotification);
-      
-      // Email notifications for critical cases
+
+      if (this.io && typeof this.io.to === 'function') {
+        this.io.to('admin_room').emit('crisis_admin_alert', adminNotification);
+      }
+
       if (crisisAnalysis.riskLevel === 'critical') {
         for (const admin of admins) {
-          if (admin.emailNotifications?.crisis) {
+          if (admin.preferences?.emailNotifications) {
             await this.sendEmailNotification(admin, adminNotification);
           }
         }
       }
-      
+
       console.log(`Admin notification sent for crisis alert ${crisisAlert._id}`);
-      
     } catch (error) {
-      console.error('Error notifying administrators:', error);
+      console.error('Error notifying administrators:', error.message);
     }
   }
-  
+
   /**
    * Setup escalation timer for unresponded alerts
    */
   setupEscalation(crisisAlert) {
+    const alertKey = crisisAlert._id.toString();
     const escalationTime = this.getEscalationTime(crisisAlert.severity);
-    
+
+    if (this.escalationTimers.has(alertKey)) {
+      clearTimeout(this.escalationTimers.get(alertKey));
+    }
+
     const escalationTimer = setTimeout(async () => {
-      if (this.activeAlerts.has(crisisAlert._id.toString()) && 
-          crisisAlert.status === 'active') {
-        
-        console.log(`Escalating unresponded crisis alert ${crisisAlert._id}`);
-        await this.escalateUnrespondedAlert(crisisAlert);
+      try {
+        this.escalationTimers.delete(alertKey);
+        const entry = this.activeAlerts.get(alertKey);
+        if (entry && entry.alert.status === 'pending') {
+          console.log(`Escalating unresponded crisis alert ${alertKey}`);
+          await this.escalateUnrespondedAlert(entry.alert);
+        }
+      } catch (error) {
+        console.error('Error in escalation timer:', error.message);
       }
     }, escalationTime * 1000);
-    
-    this.escalationTimers.set(crisisAlert._id.toString(), escalationTimer);
+
+    this.escalationTimers.set(alertKey, escalationTimer);
   }
-  
+
+  async escalateUnrespondedAlert(crisisAlert) {
+    await this.escalateToEmergency(crisisAlert, 'unresponded_timeout');
+    await this.notifyOfflineCounselors(crisisAlert);
+  }
+
   /**
    * Get escalation time based on severity
    */
   getEscalationTime(severity) {
     const escalationTimes = {
-      critical: 60,    // 1 minute
-      high: 180,       // 3 minutes
-      medium: 300,     // 5 minutes
-      low: 600         // 10 minutes
+      critical: 60,
+      high: 180,
+      medium: 300,
+      low: 600
     };
-    
+
     return escalationTimes[severity] || 300;
   }
-  
+
+  clearAlertTimers(alertId) {
+    const alertKey = alertId.toString();
+
+    if (this.escalationTimers.has(alertKey)) {
+      clearTimeout(this.escalationTimers.get(alertKey));
+      this.escalationTimers.delete(alertKey);
+    }
+
+    if (this.staggerTimers.has(alertKey)) {
+      for (const timer of this.staggerTimers.get(alertKey)) {
+        clearTimeout(timer);
+      }
+      this.staggerTimers.delete(alertKey);
+    }
+
+    if (this.monitoringIntervals.has(alertKey)) {
+      clearInterval(this.monitoringIntervals.get(alertKey));
+      this.monitoringIntervals.delete(alertKey);
+    }
+  }
+
   /**
-   * Handle counselor response to crisis alert
+   * Handle counselor response to crisis alert with atomic claim
    */
   async handleCounselorResponse(alertId, counselorId, response) {
     try {
-      const alert = this.activeAlerts.get(alertId);
-      if (!alert) {
-        throw new Error('Alert not found');
-      }
-      
       if (response.action === 'accept') {
-        // Counselor accepted the crisis session
-        await this.assignCrisisSession(alert, counselorId);
-        
-        // Cancel escalation timer
-        if (this.escalationTimers.has(alertId)) {
-          clearTimeout(this.escalationTimers.get(alertId));
-          this.escalationTimers.delete(alertId);
+        const claimedAlert = await CrisisAlert.findOneAndUpdate(
+          {
+            _id: alertId,
+            status: { $in: ['pending', 'acknowledged'] },
+            $or: [{ assignedTo: null }, { assignedTo: { $exists: false } }]
+          },
+          {
+            $set: {
+              status: 'acknowledged',
+              assignedTo: counselorId
+            }
+          },
+          { new: true }
+        );
+
+        if (!claimedAlert) {
+          throw new Error('Alert not found or already claimed by another counselor');
         }
-        
-        // Update counselor load
-        const counselor = this.counselorQueues.get(counselorId);
+
+        await this.assignCrisisSession(claimedAlert, counselorId);
+        this.clearAlertTimers(alertId);
+        this.activeAlerts.delete(alertId.toString());
+
+        const counselor = this.counselorQueues.get(counselorId.toString());
         if (counselor) {
           counselor.currentLoad++;
           counselor.currentSessions.push({
-            sessionId: alert.session,
+            sessionId: claimedAlert.session,
             type: 'crisis',
             startTime: new Date()
           });
         }
-        
-        // Notify user that help is coming
-        this.io.to(`user_${alert.user}`).emit('crisis_response', {
-          status: 'counselor_assigned',
-          counselorName: counselor?.name,
-          estimatedTime: '1-2 minutes'
-        });
-        
+
+        if (this.io && typeof this.io.to === 'function') {
+          this.io.to(`user_${claimedAlert.user}`).emit('crisis_response', {
+            status: 'counselor_assigned',
+            counselorName: counselor?.name,
+            estimatedTime: '1-2 minutes'
+          });
+        }
+
         console.log(`Crisis alert ${alertId} accepted by counselor ${counselorId}`);
-        
       } else if (response.action === 'decline') {
-        // Counselor declined - try next available
-        await this.handleCounselorDecline(alert, counselorId, response.reason);
+        const entry = this.activeAlerts.get(alertId.toString());
+        if (entry) {
+          await this.handleCounselorDecline(entry.alert, counselorId, response.reason);
+        }
       }
-      
     } catch (error) {
-      console.error('Error handling counselor response:', error);
+      console.error('Error handling counselor response:', error.message);
       throw error;
     }
   }
-  
+
+  async assignCrisisSession(alert, counselorId) {
+    if (!alert.session) return null;
+    return Session.findOneAndUpdate(
+      { _id: alert.session, status: { $ne: 'closed' }, helperId: null },
+      {
+        $set: {
+          helperId: counselorId,
+          helperType: 'counselor',
+          status: 'active',
+          acceptedAt: new Date(),
+          startedAt: new Date()
+        }
+      },
+      { new: true }
+    );
+  }
+
+  async handleCounselorDecline(alert, counselorId, reason) {
+    console.log(`Counselor ${counselorId} declined crisis alert ${alert._id}: ${reason || 'no reason'}`);
+  }
+
+  async getRecentUserMessages(userId, limit = 5) {
+    if (!userId) return [];
+    return Message.find({ senderId: userId })
+      .sort({ createdAt: -1 })
+      .limit(limit)
+      .select('message createdAt');
+  }
+
+  hasEscalated(prevAnalysis, newAnalysis) {
+    if (!prevAnalysis || !newAnalysis) return false;
+    return (RISK_RANK[newAnalysis.riskLevel] || 0) > (RISK_RANK[prevAnalysis.riskLevel] || 0);
+  }
+
+  async handleCrisisEscalation(crisisAlert, newAnalysis) {
+    const newSeverity = VALID_ALERT_SEVERITIES.has(newAnalysis.riskLevel)
+      ? newAnalysis.riskLevel
+      : 'high';
+    await this.escalateToEmergency(crisisAlert, `Escalated to ${newSeverity}`);
+  }
+
   /**
    * Start crisis monitoring
    */
-  startCrisisMonitoring(crisisAlert) {
-    // Real-time monitoring for crisis escalation
+  startCrisisMonitoring(crisisAlert, initialAnalysis = null) {
+    const alertKey = crisisAlert._id.toString();
+    if (this.monitoringIntervals.has(alertKey)) {
+      clearInterval(this.monitoringIntervals.get(alertKey));
+    }
+
     const monitoringInterval = setInterval(async () => {
       try {
-        if (!this.activeAlerts.has(crisisAlert._id.toString())) {
-          clearInterval(monitoringInterval);
+        const entry = this.activeAlerts.get(alertKey);
+        if (!entry) {
+          this.clearAlertTimers(alertKey);
           return;
         }
-        
-        // Check for new messages from user
+
         const recentMessages = await this.getRecentUserMessages(crisisAlert.user, 5);
-        
         if (recentMessages.length > 0) {
           const latestMessage = recentMessages[0];
-          const newAnalysis = analyzeAdvancedCrisis(latestMessage.content);
-          
-          // Check if crisis has escalated
-          if (this.hasEscalated(crisisAlert.analysis, newAnalysis)) {
-            console.log(`Crisis escalation detected for alert ${crisisAlert._id}`);
-            await this.handleCrisisEscalation(crisisAlert, newAnalysis);
+          const newAnalysis = analyzeAdvancedCrisis(latestMessage.message);
+
+          if (this.hasEscalated(entry.analysis || initialAnalysis, newAnalysis)) {
+            console.log(`Crisis escalation detected for alert ${alertKey}`);
+            entry.analysis = newAnalysis;
+            await this.handleCrisisEscalation(entry.alert, newAnalysis);
           }
         }
-        
       } catch (error) {
-        console.error('Error in crisis monitoring:', error);
+        console.error('Error in crisis monitoring:', error.message);
       }
-    }, 30000); // Check every 30 seconds
-    
+    }, 30000);
+
+    this.monitoringIntervals.set(alertKey, monitoringInterval);
+
     // Clean up after 2 hours
-    setTimeout(() => {
-      clearInterval(monitoringInterval);
+    const cleanupTimer = setTimeout(() => {
+      this.clearAlertTimers(alertKey);
+      this.activeAlerts.delete(alertKey);
     }, 2 * 60 * 60 * 1000);
+
+    if (!this.staggerTimers.has(alertKey)) {
+      this.staggerTimers.set(alertKey, []);
+    }
+    this.staggerTimers.get(alertKey).push(cleanupTimer);
   }
-  
+
   /**
    * Update counselor availability
    */
   updateCounselorAvailability(counselorId, availability) {
-    const counselor = this.counselorQueues.get(counselorId);
+    const counselor = this.counselorQueues.get(counselorId.toString());
     if (counselor) {
-      counselor.isAvailable = availability.isOnline;
+      counselor.isAvailable = Boolean(availability?.isOnline);
       counselor.lastActivity = new Date();
-      
-      console.log(`Updated availability for counselor ${counselorId}: ${availability.isOnline}`);
+      console.log(`Updated availability for counselor ${counselorId}: ${counselor.isAvailable}`);
     }
   }
-  
+
   /**
    * Get system status for monitoring
    */
@@ -541,7 +685,7 @@ class AutoAlertSystem {
     const availableCounselors = Array.from(this.counselorQueues.values())
       .filter(c => c.isAvailable).length;
     const activeAlerts = this.activeAlerts.size;
-    
+
     return {
       totalCounselors,
       availableCounselors,
@@ -549,6 +693,30 @@ class AutoAlertSystem {
       systemLoad: activeAlerts / Math.max(availableCounselors, 1),
       timestamp: new Date()
     };
+  }
+
+  /**
+   * Clean up all intervals, timers, and cached alerts
+   */
+  cleanup() {
+    for (const timer of this.escalationTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.escalationTimers.clear();
+
+    for (const timers of this.staggerTimers.values()) {
+      for (const timer of timers) {
+        clearTimeout(timer);
+      }
+    }
+    this.staggerTimers.clear();
+
+    for (const interval of this.monitoringIntervals.values()) {
+      clearInterval(interval);
+    }
+    this.monitoringIntervals.clear();
+
+    this.activeAlerts.clear();
   }
 }
 

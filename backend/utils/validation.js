@@ -1,4 +1,21 @@
-const { body, validationResult } = require('express-validator');
+const { body, query, validationResult } = require('express-validator');
+const mongoose = require('mongoose');
+
+// Reusable MongoDB ObjectId param validator middleware
+const validateObjectIdParam = (...paramNames) => {
+  return (req, res, next) => {
+    for (const name of paramNames) {
+      const value = req.params[name];
+      if (value !== undefined && !mongoose.Types.ObjectId.isValid(value)) {
+        return res.status(400).json({
+          success: false,
+          error: `Invalid ${name} parameter`
+        });
+      }
+    }
+    next();
+  };
+};
 
 // Validation middleware wrapper
 const validate = (validations) => {
@@ -38,18 +55,48 @@ const validateRegistration = [
   
   body('role')
     .optional()
-    .isIn(['patient', 'peer', 'counselor'])
-    .withMessage('Invalid role specified')
+    .isIn(['patient'])
+    .withMessage('Self-registration is only permitted for patient accounts')
+];
+
+// Admin/counselor registration validation (used only by admin endpoints)
+const validateAdminRegistration = [
+  body('username')
+    .isString()
+    .isLength({ min: 3, max: 30 })
+    .withMessage('Username must be between 3 and 30 characters')
+    .matches(/^[a-zA-Z0-9_]+$/)
+    .withMessage('Username can only contain letters, numbers, and underscores'),
+
+  body('email')
+    .isString()
+    .isEmail()
+    .withMessage('Please provide a valid email')
+    .normalizeEmail(),
+
+  body('password')
+    .isString()
+    .isLength({ min: 8 })
+    .withMessage('Password must be at least 8 characters long')
+    .matches(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/)
+    .withMessage('Password must contain at least one lowercase letter, one uppercase letter, and one number'),
+
+  body('role')
+    .optional()
+    .isIn(['admin', 'counselor'])
+    .withMessage('Invalid role. Only admin and counselor roles are allowed')
 ];
 
 // User login validation
 const validateLogin = [
   body('email')
+    .isString()
     .isEmail()
     .withMessage('Please provide a valid email')
     .normalizeEmail(),
   
   body('password')
+    .isString()
     .notEmpty()
     .withMessage('Password is required')
 ];
@@ -58,11 +105,15 @@ const validateLogin = [
 const validateProfileUpdate = [
   body('profile.firstName')
     .optional()
+    .isString()
+    .trim()
     .isLength({ min: 1, max: 50 })
     .withMessage('First name must be between 1 and 50 characters'),
   
   body('profile.lastName')
     .optional()
+    .isString()
+    .trim()
     .isLength({ min: 1, max: 50 })
     .withMessage('Last name must be between 1 and 50 characters'),
   
@@ -73,29 +124,57 @@ const validateProfileUpdate = [
   
   body('profile.bio')
     .optional()
+    .isString()
+    .trim()
     .isLength({ max: 500 })
-    .withMessage('Bio must be less than 500 characters')
+    .withMessage('Bio must be less than 500 characters'),
+
+  body('profile.avatar')
+    .optional({ nullable: true })
+    .isString()
+    .isURL({ protocols: ['http', 'https'], require_protocol: true })
+    .withMessage('Avatar must be a valid HTTP(S) URL'),
+
+  body('preferences.crisisAlerts')
+    .optional()
+    .isBoolean()
+    .withMessage('crisisAlerts must be a boolean'),
+
+  body('preferences.emailNotifications')
+    .optional()
+    .isBoolean()
+    .withMessage('emailNotifications must be a boolean'),
+
+  body('preferences.anonymousMode')
+    .optional()
+    .isBoolean()
+    .withMessage('anonymousMode must be a boolean')
 ];
 
 // Session creation validation
 const validateSessionCreation = [
+  body('helperType')
+    .isIn(['chatbot', 'peer', 'counselor'])
+    .withMessage('Invalid helperType'),
+
+  body('severity')
+    .optional()
+    .isIn(['mild', 'moderate', 'severe', 'critical'])
+    .withMessage('Invalid severity'),
+
   body('title')
+    .optional()
+    .isString()
+    .trim()
     .isLength({ min: 1, max: 100 })
     .withMessage('Title must be between 1 and 100 characters'),
   
-  body('type')
-    .isIn(['peer-support', 'counseling', 'group', 'crisis'])
-    .withMessage('Invalid session type'),
-  
-  body('maxParticipants')
-    .optional()
-    .isInt({ min: 2, max: 50 })
-    .withMessage('Max participants must be between 2 and 50'),
-  
   body('description')
     .optional()
-    .isLength({ max: 500 })
-    .withMessage('Description must be less than 500 characters')
+    .isString()
+    .trim()
+    .isLength({ max: 1000 })
+    .withMessage('Description must be less than 1000 characters')
 ];
 
 // Message validation - accepts both 'message' and 'content.text' formats
@@ -103,20 +182,25 @@ const validateMessage = [
   // Check for either 'message' or 'content.text'
   body()
     .custom((value, { req }) => {
-      const hasMessage = req.body.message && typeof req.body.message === 'string';
-      const hasContentText = req.body.content && req.body.content.text && typeof req.body.content.text === 'string';
+      const hasMessage = typeof req.body.message === 'string' && req.body.message.trim().length > 0;
+      const hasContentText = req.body.content && typeof req.body.content.text === 'string' && req.body.content.text.trim().length > 0;
       
       if (!hasMessage && !hasContentText) {
         throw new Error('Message is required (either as "message" or "content.text")');
       }
       
-      const messageText = hasMessage ? req.body.message : req.body.content.text;
+      const messageText = (hasMessage ? req.body.message : req.body.content.text).trim();
       if (messageText.length < 1 || messageText.length > 2000) {
         throw new Error('Message must be between 1 and 2000 characters');
       }
       
       return true;
     }),
+
+  body('replyTo')
+    .optional({ nullable: true })
+    .isMongoId()
+    .withMessage('Invalid replyTo message ID'),
   
   body('content.type')
     .optional()
@@ -140,7 +224,8 @@ const validateMessageContent = [
 // Crisis alert validation
 const validateCrisisAlert = [
   body('type')
-    .isIn(['keyword-detection', 'user-report', 'counselor-escalation'])
+    .optional()
+    .isIn(['keyword-detection', 'user-report', 'counselor-escalation', 'ai-detection'])
     .withMessage('Invalid crisis alert type'),
   
   body('severity')
@@ -149,8 +234,26 @@ const validateCrisisAlert = [
   
   body('triggerContent.text')
     .optional()
+    .isString()
     .isLength({ max: 2000 })
-    .withMessage('Trigger content must be less than 2000 characters')
+    .withMessage('Trigger content must be less than 2000 characters'),
+
+  body('description')
+    .optional()
+    .isString()
+    .trim()
+    .isLength({ min: 1, max: 2000 })
+    .withMessage('Description must be between 1 and 2000 characters'),
+
+  body('userId')
+    .optional()
+    .isMongoId()
+    .withMessage('Invalid user ID'),
+
+  body('sessionId')
+    .optional({ nullable: true })
+    .isMongoId()
+    .withMessage('Invalid session ID')
 ];
 
 // Questionnaire validation
@@ -200,13 +303,57 @@ const questionnaireValidation = {
   update: [
     body('name')
       .optional()
+      .isString()
       .isLength({ min: 3, max: 100 })
       .withMessage('Questionnaire name must be between 3 and 100 characters'),
     
     body('description')
       .optional()
+      .isString()
       .isLength({ min: 10, max: 500 })
       .withMessage('Description must be between 10 and 500 characters'),
+
+    body('instructions')
+      .optional()
+      .isString()
+      .isLength({ min: 10, max: 1000 })
+      .withMessage('Instructions must be between 10 and 1000 characters'),
+
+    body('questions')
+      .optional()
+      .isArray({ min: 1 })
+      .withMessage('At least one question is required'),
+
+    body('questions.*.questionText')
+      .optional()
+      .isString()
+      .isLength({ min: 5, max: 500 })
+      .withMessage('Question text must be between 5 and 500 characters'),
+
+    body('questions.*.questionNumber')
+      .optional()
+      .isInt({ min: 1 })
+      .withMessage('Question number must be a positive integer'),
+
+    body('questions.*.options')
+      .optional()
+      .isArray({ min: 2 })
+      .withMessage('Each question must have at least 2 options'),
+
+    body('questions.*.options.*.value')
+      .optional()
+      .isInt({ min: 0 })
+      .withMessage('Option value must be a non-negative integer'),
+
+    body('scoringRules')
+      .optional()
+      .isArray({ min: 1 })
+      .withMessage('At least one scoring rule is required'),
+
+    body('maxScore')
+      .optional()
+      .isInt({ min: 1 })
+      .withMessage('Max score must be a positive integer'),
     
     body('isActive')
       .optional()
@@ -280,15 +427,25 @@ const responseValidation = {
 // Results validation
 const resultsValidation = {
   adminAggregate: [
-    body('questionnaireType')
+    query('questionnaireType')
       .optional()
       .isIn(['PHQ-9', 'GAD-7', 'GHQ-12', 'GHQ-28'])
       .withMessage('Invalid questionnaire type'),
     
-    body('groupBy')
+    query('groupBy')
       .optional()
       .isIn(['day', 'week', 'month'])
-      .withMessage('Invalid groupBy parameter')
+      .withMessage('Invalid groupBy parameter'),
+
+    query('startDate')
+      .optional()
+      .isISO8601()
+      .withMessage('Invalid startDate'),
+
+    query('endDate')
+      .optional()
+      .isISO8601()
+      .withMessage('Invalid endDate')
   ],
   
   adminReview: [
@@ -318,7 +475,9 @@ const validateRequest = (req, res, next) => {
 
 module.exports = {
   validate,
+  validateObjectIdParam,
   validateRegistration,
+  validateAdminRegistration,
   validateLogin,
   validateProfileUpdate,
   validateSessionCreation,

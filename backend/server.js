@@ -5,13 +5,14 @@ const socketIo = require('socket.io');
 const cors = require('cors');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
+const mongoSanitize = require('express-mongo-sanitize');
 const mongoose = require('mongoose');
 
 // Import models and utilities
 const { User, Session, Message, CrisisAlert } = require('./models');
-const { auth } = require('./utils');
 const crisisDetection = require('./utils/crisisDetection');
 const aiChatbot = require('./utils/aiChatbot');
+const NotificationService = require('./utils/notificationService');
 
 // Import routes
 const routes = require('./routes');
@@ -19,6 +20,9 @@ const routes = require('./routes');
 // Initialize Express app
 const app = express();
 const server = http.createServer(app);
+
+// Trust first reverse proxy (Render / load balancers) for accurate client IPs
+app.set('trust proxy', 1);
 
 // Define allowed origins
 const allowedOrigins = [
@@ -32,34 +36,48 @@ const allowedOrigins = [
   "http://127.0.0.1:5173"
 ];
 
-// Add origins from environment variable if set
+// Add origins from environment variable if set (never allow wildcard '*' with credentials)
 if (process.env.ALLOWED_ORIGINS) {
-  const envOrigins = process.env.ALLOWED_ORIGINS.split(',').map(origin => origin.trim());
+  const envOrigins = process.env.ALLOWED_ORIGINS.split(',')
+    .map(origin => origin.trim())
+    .filter(origin => origin && origin !== '*');
   allowedOrigins.push(...envOrigins);
 }
 
 if (process.env.SOCKET_ORIGIN) {
-  const envOrigins = process.env.SOCKET_ORIGIN.split(',').map(origin => origin.trim());
+  const envOrigins = process.env.SOCKET_ORIGIN.split(',')
+    .map(origin => origin.trim())
+    .filter(origin => origin && origin !== '*');
   allowedOrigins.push(...envOrigins);
 }
+
+const corsOriginValidator = (origin, callback) => {
+  if (!origin) return callback(null, true);
+  if (allowedOrigins.includes(origin)) {
+    return callback(null, true);
+  }
+  if (
+    ['development', 'test'].includes(process.env.NODE_ENV) &&
+    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)
+  ) {
+    return callback(null, true);
+  }
+  return callback(new Error('Not allowed by CORS'));
+};
 
 // Initialize Socket.io with CORS
 const io = socketIo(server, {
   cors: {
-    origin: process.env.NODE_ENV === 'production' 
-      ? (origin, callback) => {
-          if (!origin) return callback(null, true);
-          if (allowedOrigins.indexOf(origin) !== -1 || allowedOrigins.includes('*')) {
-            callback(null, true);
-          } else {
-            callback(new Error('Not allowed by CORS'));
-          }
-        }
-      : true, // Allow all origins in development
+    origin: corsOriginValidator,
     methods: ["GET", "POST"],
     credentials: true
   }
 });
+
+// Expose Socket.IO and NotificationService to route handlers
+const notificationService = new NotificationService(io);
+app.set('io', io);
+app.set('notificationService', notificationService);
 
 // Environment variables
 const PORT = process.env.PORT || 5000;
@@ -77,51 +95,63 @@ app.use(helmet({
   },
 }));
 
-// Rate limiting - only for general API, not auth routes
+// General API rate limiting (no bypasses)
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 1000, // limit each IP to 1000 requests per windowMs
+  max: parseInt(process.env.API_RATE_LIMIT_MAX || '1000', 10),
+  standardHeaders: true,
+  legacyHeaders: false,
   message: {
     error: 'Too many requests from this IP, please try again later.'
-  },
-  skip: (req) => {
-    // Skip rate limiting for auth routes (login, register, anonymous)
-    return req.path.startsWith('/api/auth') || 
-           (req.originalUrl && req.originalUrl.startsWith('/api/auth')) || 
-           (req.url && req.url.includes('/api/auth'));
   }
 });
 
-// Apply rate limiting (auth routes are skipped)
-app.use(limiter);
+// Strict rate limiting for authentication endpoints
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: parseInt(process.env.AUTH_RATE_LIMIT_MAX || '30', 10),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    error: 'Too many authentication attempts, please try again later.'
+  }
+});
+
+// Dedicated rate limiting for AI chat endpoints
+const aiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: parseInt(process.env.AI_RATE_LIMIT_MAX || '60', 10),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    error: 'Too many AI chat requests, please slow down.'
+  }
+});
+
+// Apply general rate limiting globally
+app.use('/api', limiter);
+app.use('/api/auth', authLimiter);
+app.use('/api/ai', aiLimiter);
+app.use('/api/chatbot', aiLimiter);
 
 // CORS configuration
 app.use(cors({
-  origin: process.env.NODE_ENV === 'production' 
-    ? (origin, callback) => {
-        // Allow requests with no origin (mobile apps, Postman, etc.)
-        if (!origin) return callback(null, true);
-        
-        if (allowedOrigins.indexOf(origin) !== -1 || allowedOrigins.includes('*')) {
-          callback(null, true);
-        } else {
-          callback(new Error('Not allowed by CORS'));
-        }
-      }
-    : true, // Allow all origins in development
+  origin: corsOriginValidator,
   credentials: true
 }));
 
-// Body parsing middleware
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true }));
+// Body parsing & NoSQL injection sanitization middleware
+app.use(express.json({ limit: '1mb' }));
+app.use(express.urlencoded({ extended: true, limit: '1mb' }));
+app.use(mongoSanitize());
 
 // Database connection with better handling
 const connectDB = async () => {
   try {
+    if (!process.env.JWT_SECRET) {
+      throw new Error('JWT_SECRET environment variable must be configured');
+    }
     await mongoose.connect(MONGODB_URI, {
-      useNewUrlParser: true,
-      useUnifiedTopology: true,
       serverSelectionTimeoutMS: 5000,
       socketTimeoutMS: 45000,
       family: 4
@@ -146,26 +176,44 @@ mongoose.connection.on('disconnected', () => {
   // Connection lost
 });
 
-// Graceful shutdown
-process.on('SIGINT', async () => {
-  await mongoose.connection.close();
-  process.exit(0);
-});
+// Helper to mask user identity when anonymousMode is enabled
+const sanitizeSocketUser = (user) => {
+  if (!user) return null;
+  const isAnon = !!user.preferences?.anonymousMode && user.role === 'patient';
+  return {
+    _id: user._id ? user._id.toString() : user.id,
+    username: isAnon ? (user.anonymousId || 'Anonymous') : user.username,
+    role: user.role,
+    ...(isAnon ? { anonymousId: user.anonymousId, isAnonymous: true } : { profile: user.profile, isAnonymous: !!user.anonymousId })
+  };
+};
+
+const isDevEnv = () => process.env.NODE_ENV === 'development';
+
+const SEVERITY_ORDER = { mild: 1, moderate: 2, severe: 3, critical: 4 };
 
 // Socket.io authentication middleware
 io.use(async (socket, next) => {
   try {
-    const token = socket.handshake.auth.token;
+    const token = socket.handshake.auth && socket.handshake.auth.token;
     
-    if (!token) {
+    if (!token || typeof token !== 'string') {
       return next(new Error('Authentication error: No token provided'));
     }
 
     const decoded = require('jsonwebtoken').verify(token, process.env.JWT_SECRET);
+    if (decoded.type && decoded.type !== 'access') {
+      return next(new Error('Authentication error: Invalid token type'));
+    }
+
     const user = await User.findById(decoded.id).select('-password');
     
     if (!user || !user.isActive) {
       return next(new Error('Authentication error: Invalid user'));
+    }
+
+    if ((decoded.tokenVersion ?? 0) !== (user.tokenVersion ?? 0)) {
+      return next(new Error('Authentication error: Token revoked'));
     }
 
     socket.userId = user._id.toString();
@@ -178,7 +226,9 @@ io.use(async (socket, next) => {
 
 // Socket.io connection handling
 io.on('connection', async (socket) => {
-  // Update user online status
+  // Update user online status and join personal notification room
+  socket.join(`user_${socket.userId}`);
+
   try {
     await User.findByIdAndUpdate(socket.userId, {
       isOnline: true,
@@ -210,12 +260,14 @@ io.on('connection', async (socket) => {
     console.error('Error joining session rooms:', error);
   }
 
-  // Add rate limiting for session operations
+  // Add rate limiting for socket operations
   socket.lastSessionAction = 0;
   socket.sessionActionCooldown = 500; // 500ms cooldown between session actions
+  socket.lastCrisisAlertAt = 0;
+  socket.messageTimestamps = [];
 
   // Handle user joining a session
-  socket.on('join-session', async (data) => {
+  socket.on('join-session', async (data = {}) => {
     try {
       const now = Date.now();
       if (now - socket.lastSessionAction < socket.sessionActionCooldown) {
@@ -225,10 +277,10 @@ io.on('connection', async (socket) => {
 
       const { sessionId } = data;
 
-      if (!sessionId) {
+      if (!sessionId || !mongoose.Types.ObjectId.isValid(sessionId)) {
         socket.emit('error', { 
           event: 'join-session',
-          message: 'Session ID is required' 
+          message: 'Valid session ID is required' 
         });
         return;
       }
@@ -248,8 +300,8 @@ io.on('connection', async (socket) => {
       }
 
       const session = await Session.findById(sessionId)
-        .populate('patientId', 'username profile anonymousId role')
-        .populate('helperId', 'username profile role');
+        .populate('patientId', 'username profile anonymousId role preferences')
+        .populate('helperId', 'username profile role preferences');
       
       if (!session) {
         socket.emit('error', { 
@@ -259,12 +311,12 @@ io.on('connection', async (socket) => {
         return;
       }
 
-      // Check if user has permission to join session
+      // Only session participants (patientId / assigned helperId) or admins can join
       const isPatient = session.patientId._id.toString() === socket.userId;
       const isHelper = session.helperId && session.helperId._id.toString() === socket.userId;
-      const isCounselorOrAdmin = ['counselor', 'admin'].includes(socket.user.role);
+      const isAdmin = socket.user.role === 'admin';
 
-      if (!isPatient && !isHelper && !isCounselorOrAdmin) {
+      if (!isPatient && !isHelper && !isAdmin) {
         socket.emit('error', { 
           event: 'join-session',
           message: 'Not authorized to join this session' 
@@ -279,11 +331,7 @@ io.on('connection', async (socket) => {
       if (socket.currentSession && socket.currentSession !== sessionId) {
         socket.leave(`session_${socket.currentSession}`);
         socket.to(`session_${socket.currentSession}`).emit('user-left-session', {
-          user: {
-            _id: socket.userId,
-            username: socket.user.username,
-            role: socket.user.role
-          },
+          user: sanitizeSocketUser(socket.user),
           sessionId: socket.currentSession,
           reason: 'switched_session',
           timestamp: new Date()
@@ -294,13 +342,7 @@ io.on('connection', async (socket) => {
       
       // Notify others in the session
       socket.to(`session_${sessionId}`).emit('user-joined-session', {
-        user: {
-          _id: socket.userId,
-          username: socket.user.username,
-          role: socket.user.role,
-          profile: socket.user.profile,
-          isAnonymous: !!socket.user.anonymousId
-        },
+        user: sanitizeSocketUser(socket.user),
         sessionId,
         timestamp: new Date()
       });
@@ -315,8 +357,8 @@ io.on('connection', async (socket) => {
           severity: session.severity
         },
         participants: {
-          patient: session.patientId,
-          helper: session.helperId
+          patient: sanitizeSocketUser(session.patientId),
+          helper: sanitizeSocketUser(session.helperId)
         }
       });
 
@@ -325,23 +367,35 @@ io.on('connection', async (socket) => {
       socket.emit('error', { 
         event: 'join-session',
         message: 'Failed to join session',
-        details: error.message 
+        ...(isDevEnv() && { details: error.message })
       });
     }
   });
 
   // Handle sending messages
-  socket.on('send-message', async (data) => {
+  socket.on('send-message', async (data = {}) => {
     try {
       const { sessionId, message, messageType = 'text', replyTo } = data;
 
-      if (!sessionId || !message || message.trim().length === 0) {
+      if (!sessionId || !mongoose.Types.ObjectId.isValid(sessionId) || typeof message !== 'string' || message.trim().length === 0 || message.trim().length > 2000) {
         socket.emit('error', { 
           event: 'send-message',
-          message: 'Session ID and message are required' 
+          message: 'Valid session ID and non-empty message (max 2000 chars) are required' 
         });
         return;
       }
+
+      // Per-socket message rate limiting (max 20 messages per 10 seconds)
+      const now = Date.now();
+      socket.messageTimestamps = socket.messageTimestamps.filter(ts => now - ts < 10000);
+      if (socket.messageTimestamps.length >= 20) {
+        socket.emit('error', {
+          event: 'send-message',
+          message: 'Message rate limit exceeded. Please slow down.'
+        });
+        return;
+      }
+      socket.messageTimestamps.push(now);
 
       // Check MongoDB connection before operations
       if (mongoose.connection.readyState !== 1) {
@@ -362,6 +416,14 @@ io.on('connection', async (socket) => {
         return;
       }
 
+      if (session.status === 'closed') {
+        socket.emit('error', {
+          event: 'send-message',
+          message: 'Cannot send message to a closed session'
+        });
+        return;
+      }
+
       const isPatient = session.patientId.toString() === socket.userId;
       const isHelper = session.helperId && session.helperId.toString() === socket.userId;
 
@@ -373,6 +435,34 @@ io.on('connection', async (socket) => {
         return;
       }
 
+      // Verify replyTo belongs to the same session and is not deleted
+      let validReplyTo = undefined;
+      if (replyTo) {
+        if (!mongoose.Types.ObjectId.isValid(replyTo)) {
+          socket.emit('error', {
+            event: 'send-message',
+            message: 'Invalid replyTo message ID'
+          });
+          return;
+        }
+        const replyMsgExists = await Message.exists({
+          _id: replyTo,
+          sessionId,
+          'metadata.isDeleted': false
+        });
+        if (!replyMsgExists) {
+          socket.emit('error', {
+            event: 'send-message',
+            message: 'Referenced reply message not found in this session'
+          });
+          return;
+        }
+        validReplyTo = replyTo;
+      }
+
+      // Prevent spoofing system/escalation message types from client
+      const safeMessageType = ['text', 'image', 'file'].includes(messageType) ? messageType : 'text';
+
       // Create message with current timestamp to avoid delays
       const messageTimestamp = new Date();
       const newMessage = new Message({
@@ -380,15 +470,16 @@ io.on('connection', async (socket) => {
         senderId: socket.userId,
         message: message.trim(),
         senderRole: socket.user.role,
-        messageType,
-        replyTo,
+        messageType: safeMessageType,
+        replyTo: validReplyTo,
         createdAt: messageTimestamp
       });
 
       await newMessage.save();
-      await newMessage.populate('senderId', 'username profile anonymousId role');
+      await session.incrementMessageCount();
+      await newMessage.populate('senderId', 'username profile anonymousId role preferences');
 
-      if (replyTo) {
+      if (validReplyTo) {
         await newMessage.populate('replyTo', 'message senderId');
       }
 
@@ -397,16 +488,21 @@ io.on('connection', async (socket) => {
         const crisisResult = await crisisDetection.processMessageForCrisis(newMessage);
         
         if (crisisResult.alert) {
-          // Emit crisis alert to responders
           io.to('crisis_responders').emit('crisis-alert', {
             alert: {
               _id: crisisResult.alert._id,
               severity: crisisResult.alert.severity,
-              user: crisisResult.alert.user,
+              user: sanitizeSocketUser(crisisResult.alert.user),
               session: sessionId,
               confidence: crisisResult.analysis.confidence
             },
-            message: newMessage,
+            message: {
+              _id: newMessage._id,
+              sessionId: newMessage.sessionId,
+              senderId: sanitizeSocketUser(newMessage.senderId),
+              message: newMessage.message,
+              createdAt: messageTimestamp.toISOString()
+            },
             timestamp: new Date()
           });
 
@@ -421,13 +517,13 @@ io.on('connection', async (socket) => {
         message: {
           _id: newMessage._id,
           sessionId: newMessage.sessionId,
-          senderId: newMessage.senderId,
+          senderId: sanitizeSocketUser(newMessage.senderId),
           message: newMessage.message,
           senderRole: newMessage.senderRole,
           messageType: newMessage.messageType,
-          createdAt: messageTimestamp.toISOString(), // Use the timestamp we created when message was received
+          createdAt: messageTimestamp.toISOString(),
           replyTo: newMessage.replyTo,
-          crisisDetected: !!newMessage.crisisDetection.isCrisis
+          crisisDetected: !!(newMessage.crisisDetection && newMessage.crisisDetection.isCrisis)
         },
         timestamp: messageTimestamp
       });
@@ -440,7 +536,7 @@ io.on('connection', async (socket) => {
             
             const aiMessage = new Message({
               sessionId: sessionId,
-              senderId: socket.userId, // In production, use bot user ID
+              senderId: socket.userId,
               message: aiResponseData.content.text,
               senderRole: 'chatbot',
               messageType: 'text',
@@ -448,8 +544,8 @@ io.on('connection', async (socket) => {
             });
 
             await aiMessage.save();
+            await session.incrementMessageCount();
 
-            // Broadcast AI response
             io.to(`session_${sessionId}`).emit('new-message', {
               message: {
                 _id: aiMessage._id,
@@ -466,7 +562,7 @@ io.on('connection', async (socket) => {
           } catch (aiError) {
             console.error('AI response error:', aiError);
           }
-        }, Math.random() * 2000 + 1000); // Random delay 1-3 seconds
+        }, Math.random() * 2000 + 1000);
       }
 
     } catch (error) {
@@ -474,20 +570,28 @@ io.on('connection', async (socket) => {
       socket.emit('error', { 
         event: 'send-message',
         message: 'Failed to send message',
-        details: error.message 
+        ...(isDevEnv() && { details: error.message })
       });
     }
   });
 
   // Handle session escalation
-  socket.on('escalate-session', async (data) => {
+  socket.on('escalate-session', async (data = {}) => {
     try {
       const { sessionId, newSeverity, reason, targetHelperType } = data;
 
-      if (!sessionId || !newSeverity) {
+      if (!sessionId || !mongoose.Types.ObjectId.isValid(sessionId) || !newSeverity || !SEVERITY_ORDER[newSeverity]) {
         socket.emit('error', { 
           event: 'escalate-session',
-          message: 'Session ID and severity are required' 
+          message: 'Valid session ID and severity (mild, moderate, severe, critical) are required' 
+        });
+        return;
+      }
+
+      if (targetHelperType && !['peer', 'counselor', 'chatbot'].includes(targetHelperType)) {
+        socket.emit('error', {
+          event: 'escalate-session',
+          message: 'Invalid targetHelperType'
         });
         return;
       }
@@ -501,12 +605,20 @@ io.on('connection', async (socket) => {
         return;
       }
 
-      // Check permissions
+      if (session.status === 'closed') {
+        socket.emit('error', {
+          event: 'escalate-session',
+          message: 'Cannot escalate a closed session'
+        });
+        return;
+      }
+
+      // Check permissions (participants or admin only)
       const isPatient = session.patientId.toString() === socket.userId;
       const isHelper = session.helperId && session.helperId.toString() === socket.userId;
-      const isCounselorOrAdmin = ['counselor', 'admin'].includes(socket.user.role);
+      const isAdmin = socket.user.role === 'admin';
 
-      if (!isPatient && !isHelper && !isCounselorOrAdmin) {
+      if (!isPatient && !isHelper && !isAdmin) {
         socket.emit('error', { 
           event: 'escalate-session',
           message: 'Not authorized to escalate this session' 
@@ -514,14 +626,33 @@ io.on('connection', async (socket) => {
         return;
       }
 
+      // Enforce monotonic severity increase for non-admins
+      if (!isAdmin && SEVERITY_ORDER[newSeverity] < (SEVERITY_ORDER[session.severity] || 0)) {
+        socket.emit('error', {
+          event: 'escalate-session',
+          message: 'Cannot downgrade session severity'
+        });
+        return;
+      }
+
       let newSession = null;
-      
+      const safeReason = typeof reason === 'string' ? reason.trim().slice(0, 500) : 'Escalated via session';
+
       // Check if escalating from peer to counselor
       if (targetHelperType === 'counselor' && session.helperType === 'peer') {
-        // End the current peer session
+        if (session.status === 'escalated') {
+          socket.emit('error', {
+            event: 'escalate-session',
+            message: 'Session has already been escalated'
+          });
+          return;
+        }
+
+        const previousHelperId = session.helperId;
         session.status = 'escalated';
-        session.closedAt = new Date();
-        session.escalationReason = reason;
+        session.endedAt = new Date();
+        session.metadata = session.metadata || {};
+        session.metadata.escalationReason = safeReason;
         await session.save();
 
         // Create a new counselor session request
@@ -531,19 +662,21 @@ io.on('connection', async (socket) => {
           severity: newSeverity,
           status: 'waiting',
           title: `Escalated from Peer Support - ${session.title || 'Support Needed'}`,
-          description: `This session was escalated from peer support. Original reason: ${reason}`,
-          escalatedFrom: sessionId,
+          description: `This session was escalated from peer support. Original reason: ${safeReason}`,
+          metadata: {
+            escalatedFrom: sessionId,
+            escalationReason: safeReason
+          },
           createdAt: new Date()
         });
 
         await newSession.save();
-        await newSession.populate('patientId', 'username profile anonymousId role');
+        await newSession.populate('patientId', 'username profile anonymousId role preferences');
 
-        // Notify all counselors about the new session
         io.to('crisis_responders').emit('new-session-available', {
           session: {
             _id: newSession._id,
-            patientId: newSession.patientId,
+            patientId: sanitizeSocketUser(newSession.patientId),
             helperType: newSession.helperType,
             severity: newSession.severity,
             status: newSession.status,
@@ -555,50 +688,38 @@ io.on('connection', async (socket) => {
           escalated: true
         });
 
-        // Remove helper from current session room
-        const currentHelperSocket = [...io.sockets.sockets.values()]
-          .find(s => s.userId === session.helperId.toString());
-        
-        if (currentHelperSocket) {
-          currentHelperSocket.leave(`session_${sessionId}`);
+        if (previousHelperId) {
+          const currentHelperSocket = [...io.sockets.sockets.values()]
+            .find(s => s.userId === previousHelperId.toString());
+          if (currentHelperSocket) {
+            currentHelperSocket.leave(`session_${sessionId}`);
+          }
         }
 
       } else {
-        // Regular escalation without changing helper type
-        await session.escalateSession(newSeverity, reason);
+        await session.escalateSession(newSeverity, safeReason);
       }
 
-      // Notify session participants about escalation
       if (targetHelperType === 'counselor' && session.helperType === 'peer') {
-        // Notify patient about escalation to counselor
         io.to(`session_${sessionId}`).emit('session-escalated-to-counselor', {
           sessionId,
           newSessionId: newSession ? newSession._id : null,
           escalation: {
             newSeverity,
-            reason,
-            escalatedBy: {
-              _id: socket.userId,
-              username: socket.user.username,
-              role: socket.user.role
-            },
+            reason: safeReason,
+            escalatedBy: sanitizeSocketUser(socket.user),
             targetHelperType,
             timestamp: new Date()
           },
           message: 'Your peer support session has been escalated to a professional counselor for specialized assistance.'
         });
       } else {
-        // Regular escalation notification
         io.to(`session_${sessionId}`).emit('session-escalated', {
           sessionId,
           escalation: {
             newSeverity,
-            reason,
-            escalatedBy: {
-              _id: socket.userId,
-              username: socket.user.username,
-              role: socket.user.role
-            },
+            reason: safeReason,
+            escalatedBy: sanitizeSocketUser(socket.user),
             targetHelperType,
             timestamp: new Date()
           },
@@ -611,12 +732,11 @@ io.on('connection', async (socket) => {
         });
       }
 
-      // Notify crisis responders if escalated to critical
       if (newSeverity === 'critical') {
         io.to('crisis_responders').emit('session-escalated-critical', {
           sessionId,
           severity: newSeverity,
-          reason,
+          reason: safeReason,
           patient: session.patientId,
           timestamp: new Date()
         });
@@ -627,59 +747,103 @@ io.on('connection', async (socket) => {
       socket.emit('error', { 
         event: 'escalate-session',
         message: 'Failed to escalate session',
-        details: error.message 
+        ...(isDevEnv() && { details: error.message })
       });
     }
   });
 
   // Handle crisis alert broadcasting
-  socket.on('crisis-alert', async (data) => {
+  socket.on('crisis-alert', async (data = {}) => {
     try {
-      const { severity = 'critical', description, location, sessionId } = data;
-
-      if (!description) {
-        socket.emit('error', { 
+      const now = Date.now();
+      if (now - socket.lastCrisisAlertAt < 10000) {
+        socket.emit('error', {
           event: 'crisis-alert',
-          message: 'Crisis description is required' 
+          message: 'Please wait before sending another crisis alert'
         });
         return;
       }
 
-      // Create crisis alert
+      const { severity = 'critical', description, location, sessionId } = data;
+
+      if (typeof description !== 'string' || description.trim().length === 0 || description.trim().length > 2000) {
+        socket.emit('error', { 
+          event: 'crisis-alert',
+          message: 'Valid crisis description (1-2000 chars) is required' 
+        });
+        return;
+      }
+
+      if (!['low', 'medium', 'high', 'critical'].includes(severity)) {
+        socket.emit('error', {
+          event: 'crisis-alert',
+          message: 'Invalid severity level'
+        });
+        return;
+      }
+
+      let verifiedSessionId = null;
+      if (sessionId) {
+        if (!mongoose.Types.ObjectId.isValid(sessionId)) {
+          socket.emit('error', {
+            event: 'crisis-alert',
+            message: 'Invalid session ID'
+          });
+          return;
+        }
+        const session = await Session.findById(sessionId);
+        if (!session) {
+          socket.emit('error', {
+            event: 'crisis-alert',
+            message: 'Session not found'
+          });
+          return;
+        }
+        const isParticipant = session.patientId.toString() === socket.userId ||
+          (session.helperId && session.helperId.toString() === socket.userId);
+        if (!isParticipant && socket.user.role !== 'admin') {
+          socket.emit('error', {
+            event: 'crisis-alert',
+            message: 'Not authorized to reference this session in a crisis alert'
+          });
+          return;
+        }
+        verifiedSessionId = session._id;
+      }
+
+      socket.lastCrisisAlertAt = now;
+
       const alert = new CrisisAlert({
         user: socket.userId,
-        session: sessionId || null,
+        session: verifiedSessionId,
         type: 'user-report',
         severity: severity,
         triggerContent: {
-          text: description
+          text: description.trim()
         },
         metadata: {
-          userLocation: location || {},
+          userLocation: location && typeof location === 'object' ? location : {},
           socketTriggered: true
         }
       });
 
       await alert.save();
-      await alert.populate('user', 'username profile anonymousId');
+      await alert.populate('user', 'username profile anonymousId role preferences');
 
-      // Broadcast to all crisis responders
       io.to('crisis_responders').emit('crisis-alert', {
         alert: {
           _id: alert._id,
           severity: alert.severity,
           type: alert.type,
-          user: alert.user,
-          session: sessionId,
-          description,
-          location,
+          user: sanitizeSocketUser(alert.user),
+          session: verifiedSessionId,
+          description: description.trim(),
           createdAt: alert.createdAt
         },
         urgency: 'immediate',
         timestamp: new Date()
       });
 
-      // Send confirmation to user
       socket.emit('crisis-alert-sent', {
         alertId: alert._id,
         message: 'Crisis alert sent to all available responders',
@@ -696,33 +860,37 @@ io.on('connection', async (socket) => {
       socket.emit('error', { 
         event: 'crisis-alert',
         message: 'Failed to send crisis alert',
-        details: error.message 
+        ...(isDevEnv() && { details: error.message })
       });
     }
   });
 
   // Handle typing indicators
-  socket.on('typing-indicator', (data) => {
+  socket.on('typing-indicator', async (data = {}) => {
     try {
       const { sessionId, isTyping } = data;
 
-      if (!sessionId) {
+      if (!sessionId || !mongoose.Types.ObjectId.isValid(sessionId)) {
         socket.emit('error', { 
           event: 'typing-indicator',
-          message: 'Session ID is required' 
+          message: 'Valid session ID is required' 
         });
         return;
       }
 
-      // Broadcast typing status to other session participants
+      // Only broadcast if the user is actually joined to the session room
+      if (!socket.rooms.has(`session_${sessionId}`)) {
+        socket.emit('error', {
+          event: 'typing-indicator',
+          message: 'Not authorized to emit typing indicator for this session'
+        });
+        return;
+      }
+
       socket.to(`session_${sessionId}`).emit('user-typing', {
         sessionId,
-        user: {
-          _id: socket.userId,
-          username: socket.user.username,
-          role: socket.user.role
-        },
-        isTyping,
+        user: sanitizeSocketUser(socket.user),
+        isTyping: !!isTyping,
         timestamp: new Date()
       });
     } catch (error) {
@@ -731,14 +899,14 @@ io.on('connection', async (socket) => {
   });
 
   // Handle session status updates
-  socket.on('session-status', async (data) => {
+  socket.on('session-status', async (data = {}) => {
     try {
       const { sessionId, status, additionalData = {} } = data;
 
-      if (!sessionId || !status) {
+      if (!sessionId || !mongoose.Types.ObjectId.isValid(sessionId) || !['waiting', 'active', 'escalated', 'closed'].includes(status)) {
         socket.emit('error', { 
           event: 'session-status',
-          message: 'Session ID and status are required' 
+          message: 'Valid session ID and status are required' 
         });
         return;
       }
@@ -752,12 +920,12 @@ io.on('connection', async (socket) => {
         return;
       }
 
-      // Check permissions to update status
+      // Only participants (patientId / assigned helperId) or admins may update status
       const isPatient = session.patientId.toString() === socket.userId;
       const isHelper = session.helperId && session.helperId.toString() === socket.userId;
-      const isCounselorOrAdmin = ['counselor', 'admin'].includes(socket.user.role);
+      const isAdmin = socket.user.role === 'admin';
 
-      if (!isPatient && !isHelper && !isCounselorOrAdmin) {
+      if (!isPatient && !isHelper && !isAdmin) {
         socket.emit('error', { 
           event: 'session-status',
           message: 'Not authorized to update session status' 
@@ -765,7 +933,33 @@ io.on('connection', async (socket) => {
         return;
       }
 
-      // Update session status
+      // Enforce state-machine rules: closed sessions cannot be reopened
+      if (session.status === 'closed') {
+        socket.emit('error', {
+          event: 'session-status',
+          message: 'Cannot change status of a closed session'
+        });
+        return;
+      }
+
+      // Patients cannot force-close escalated sessions or assign arbitrary non-closed transitions
+      if (isPatient && !isHelper && !isAdmin) {
+        if (session.status === 'escalated' && status === 'closed') {
+          socket.emit('error', {
+            event: 'session-status',
+            message: 'Escalated crisis sessions require counselor or admin closure'
+          });
+          return;
+        }
+        if (status !== 'closed') {
+          socket.emit('error', {
+            event: 'session-status',
+            message: 'Patients may only close active/waiting sessions'
+          });
+          return;
+        }
+      }
+
       const oldStatus = session.status;
       session.status = status;
 
@@ -773,25 +967,28 @@ io.on('connection', async (socket) => {
         session.startedAt = new Date();
       } else if (status === 'closed' && !session.endedAt) {
         session.endedAt = new Date();
-        if (additionalData.rating) session.rating = additionalData.rating;
-        if (additionalData.feedback) session.feedback = additionalData.feedback;
-        if (additionalData.notes) session.sessionNotes = additionalData.notes;
+        // Only patient may submit rating/feedback; only helper/admin may write sessionNotes
+        if (isPatient) {
+          if (typeof additionalData.rating === 'number' && additionalData.rating >= 1 && additionalData.rating <= 5 && !session.rating) {
+            session.rating = additionalData.rating;
+          }
+          if (typeof additionalData.feedback === 'string' && !session.feedback) {
+            session.feedback = additionalData.feedback.trim().slice(0, 1000);
+          }
+        }
+        if ((isHelper || isAdmin) && typeof additionalData.notes === 'string') {
+          session.sessionNotes = additionalData.notes.trim().slice(0, 2000);
+        }
       }
 
       await session.save();
 
-      // Notify all session participants about status change
       io.to(`session_${sessionId}`).emit('session-status-updated', {
         sessionId,
         statusChange: {
           from: oldStatus,
           to: status,
-          updatedBy: {
-            _id: socket.userId,
-            username: socket.user.username,
-            role: socket.user.role
-          },
-          additionalData,
+          updatedBy: sanitizeSocketUser(socket.user),
           timestamp: new Date()
         },
         session: {
@@ -807,13 +1004,13 @@ io.on('connection', async (socket) => {
       socket.emit('error', { 
         event: 'session-status',
         message: 'Failed to update session status',
-        details: error.message 
+        ...(isDevEnv() && { details: error.message })
       });
     }
   });
 
   // Handle leaving a session
-  socket.on('leave-session', async (data) => {
+  socket.on('leave-session', async (data = {}) => {
     try {
       const now = Date.now();
       if (now - socket.lastSessionAction < socket.sessionActionCooldown) {
@@ -831,20 +1028,14 @@ io.on('connection', async (socket) => {
         return;
       }
 
-      // Only leave if currently in this session
       if (socket.currentSession !== sessionId) {
         return;
       }
 
       socket.leave(`session_${sessionId}`);
       
-      // Notify others in the session
       socket.to(`session_${sessionId}`).emit('user-left-session', {
-        user: {
-          _id: socket.userId,
-          username: socket.user.username,
-          role: socket.user.role
-        },
+        user: sanitizeSocketUser(socket.user),
         sessionId,
         timestamp: new Date()
       });
@@ -856,43 +1047,48 @@ io.on('connection', async (socket) => {
       socket.emit('error', { 
         event: 'leave-session',
         message: 'Failed to leave session',
-        details: error.message 
+        ...(isDevEnv() && { details: error.message })
       });
     }
   });
 
-  // Handle user status updates
-  socket.on('update-user-status', async (data) => {
+  // Handle user presence status updates (never modifies User.isActive)
+  socket.on('update-user-status', async (data = {}) => {
     try {
       const { status } = data;
       
-      if (!status) {
+      if (!['online', 'active', 'away', 'busy', 'offline'].includes(status)) {
         socket.emit('error', { 
           event: 'update-user-status',
-          message: 'Status is required' 
+          message: 'Valid status (online, active, away, busy, offline) is required' 
         });
         return;
       }
 
       await User.findByIdAndUpdate(socket.userId, { 
-        isActive: status === 'active',
+        isOnline: status !== 'offline',
         lastActive: new Date()
       });
       
-      // Notify connected users about status change
-      socket.broadcast.emit('user-status-updated', {
-        userId: socket.userId,
-        username: socket.user.username,
-        status,
-        timestamp: new Date()
-      });
+      // Scope presence broadcast strictly to the user's joined session rooms (not globally)
+      const sanitized = sanitizeSocketUser(socket.user);
+      for (const room of socket.rooms) {
+        if (room.startsWith('session_')) {
+          socket.to(room).emit('user-status-updated', {
+            userId: socket.userId,
+            username: sanitized.username,
+            status,
+            timestamp: new Date()
+          });
+        }
+      }
 
     } catch (error) {
       console.error('Error updating user status:', error);
       socket.emit('error', { 
         event: 'update-user-status',
         message: 'Failed to update status',
-        details: error.message 
+        ...(isDevEnv() && { details: error.message })
       });
     }
   });
@@ -900,33 +1096,33 @@ io.on('connection', async (socket) => {
   // Handle disconnection
   socket.on('disconnect', async () => {
     try {
-      // Update user offline status
       await User.findByIdAndUpdate(socket.userId, {
         isOnline: false,
         lastActive: new Date()
       });
 
-      // Notify session participants if user was in a session
+      const sanitized = sanitizeSocketUser(socket.user);
+
       if (socket.currentSession) {
         socket.to(`session_${socket.currentSession}`).emit('user-left-session', {
-          user: {
-            _id: socket.userId,
-            username: socket.user.username,
-            role: socket.user.role
-          },
+          user: sanitized,
           sessionId: socket.currentSession,
           reason: 'disconnect',
           timestamp: new Date()
         });
       }
 
-      // Notify about offline status
-      socket.broadcast.emit('user-status-updated', {
-        userId: socket.userId,
-        username: socket.user.username,
-        status: 'offline',
-        timestamp: new Date()
-      });
+      // Notify only session rooms user belonged to rather than broadcasting globally
+      for (const room of socket.rooms) {
+        if (room.startsWith('session_')) {
+          socket.to(room).emit('user-status-updated', {
+            userId: socket.userId,
+            username: sanitized.username,
+            status: 'offline',
+            timestamp: new Date()
+          });
+        }
+      }
     } catch (error) {
       console.error('Error handling disconnect:', error);
     }
@@ -985,12 +1181,12 @@ app.use((error, req, res, next) => {
     error: process.env.NODE_ENV === 'production' 
       ? 'Internal server error' 
       : error.message,
-    ...(process.env.NODE_ENV !== 'production' && { stack: error.stack })
+    ...(process.env.NODE_ENV === 'development' && { stack: error.stack })
   });
 });
 
-// Graceful shutdown handling
-process.on('SIGTERM', async () => {
+// Graceful shutdown handling (single unified handler for SIGTERM & SIGINT)
+const gracefulShutdown = async () => {
   try {
     await mongoose.connection.close();
     server.close(() => {
@@ -1000,19 +1196,10 @@ process.on('SIGTERM', async () => {
     console.error('Error during shutdown:', error);
     process.exit(1);
   }
-});
+};
 
-process.on('SIGINT', async () => {
-  try {
-    await mongoose.connection.close();
-    server.close(() => {
-      process.exit(0);
-    });
-  } catch (error) {
-    console.error('Error during shutdown:', error);
-    process.exit(1);
-  }
-});
+process.on('SIGTERM', gracefulShutdown);
+process.on('SIGINT', gracefulShutdown);
 
 // Start server
 const startServer = async () => {
@@ -1030,7 +1217,9 @@ const startServer = async () => {
   }
 };
 
-// Start the server
-startServer();
+// Only auto-start when executed directly (allows importing app/io in tests)
+if (require.main === module) {
+  startServer();
+}
 
-module.exports = { app, server, io };
+module.exports = { app, server, io, connectDB };

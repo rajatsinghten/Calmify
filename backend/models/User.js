@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
@@ -34,7 +35,7 @@ const userSchema = new mongoose.Schema({
     sparse: true, // Only for patients who want anonymity
     default: function() {
       if (this.role === 'patient') {
-        return 'anon_' + Math.random().toString(36).substr(2, 9);
+        return `anon_${Date.now().toString(36)}_${crypto.randomBytes(8).toString('hex')}`;
       }
       return undefined;
     }
@@ -46,6 +47,20 @@ const userSchema = new mongoose.Schema({
   lastActive: {
     type: Date,
     default: Date.now
+  },
+  lastSeen: {
+    type: Date
+  },
+  suspendedUntil: {
+    type: Date
+  },
+  tokenVersion: {
+    type: Number,
+    default: 0
+  },
+  refreshTokenHash: {
+    type: String,
+    default: null
   },
   profile: {
     firstName: {
@@ -99,9 +114,9 @@ userSchema.index({ role: 1 });
 // Hash password before saving
 userSchema.pre('save', async function(next) {
   if (!this.isModified('password')) return next();
-  
+
   try {
-    const salt = await bcrypt.genSalt(10);
+    const salt = await bcrypt.genSalt(12);
     this.password = await bcrypt.hash(this.password, salt);
     next();
   } catch (error) {
@@ -118,17 +133,23 @@ userSchema.methods.comparePassword = async function(candidatePassword) {
   }
 };
 
-// Method to generate JWT token
+// Method to generate JWT access token
 userSchema.methods.generateToken = function() {
+  if (!process.env.JWT_SECRET) {
+    throw new Error('JWT_SECRET environment variable is required');
+  }
+
   return jwt.sign(
     {
       id: this._id,
       email: this.email,
-      role: this.role
+      role: this.role,
+      type: 'access',
+      tokenVersion: this.tokenVersion ?? 0
     },
     process.env.JWT_SECRET,
     {
-      expiresIn: process.env.JWT_EXPIRES_IN || '7d'
+      expiresIn: process.env.JWT_ACCESS_EXPIRES_IN || '1h'
     }
   );
 };
@@ -139,10 +160,11 @@ userSchema.methods.updateLastActive = function() {
   return this.save();
 };
 
-// Remove password from JSON output
+// Remove sensitive fields from JSON output
 userSchema.methods.toJSON = function() {
   const userObject = this.toObject();
   delete userObject.password;
+  delete userObject.refreshTokenHash;
   return userObject;
 };
 

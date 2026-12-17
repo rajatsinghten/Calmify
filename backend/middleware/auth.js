@@ -2,6 +2,21 @@ const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const { extractTokenFromHeader } = require('../utils/security');
 
+const LAST_ACTIVE_THROTTLE_MS = 60 * 1000;
+
+/**
+ * Throttled atomic update of user.lastActive (avoids per-request user.save() races)
+ */
+const touchLastActive = async (user) => {
+  const now = Date.now();
+  const lastActiveMs = user.lastActive ? new Date(user.lastActive).getTime() : 0;
+  if (now - lastActiveMs > LAST_ACTIVE_THROTTLE_MS) {
+    const updatedAt = new Date(now);
+    user.lastActive = updatedAt;
+    await User.updateOne({ _id: user._id }, { $set: { lastActive: updatedAt } });
+  }
+};
+
 /**
  * Authentication Middleware
  * Verifies JWT tokens and extracts user information
@@ -12,6 +27,14 @@ const { extractTokenFromHeader } = require('../utils/security');
  */
 const authenticateToken = async (req, res, next) => {
   try {
+    if (!process.env.JWT_SECRET) {
+      return res.status(500).json({
+        success: false,
+        message: 'Authentication configuration error',
+        error: 'AUTH_CONFIG_ERROR'
+      });
+    }
+
     const authHeader = req.headers.authorization;
     const token = extractTokenFromHeader(authHeader);
 
@@ -25,25 +48,31 @@ const authenticateToken = async (req, res, next) => {
 
     // Verify token
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    
-    // Check if token is blacklisted (in production, check Redis)
-    // const isBlacklisted = await checkTokenBlacklist(token);
-    // if (isBlacklisted) {
-    //   return res.status(401).json({
-    //     success: false,
-    //     message: 'Token has been revoked',
-    //     error: 'REVOKED_TOKEN'
-    //   });
-    // }
+
+    if (decoded.type !== 'access') {
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid token type',
+        error: 'INVALID_TOKEN_TYPE'
+      });
+    }
 
     // Get user from database
     const user = await User.findById(decoded.id).select('-password');
-    
+
     if (!user) {
       return res.status(401).json({
         success: false,
         message: 'User not found',
         error: 'USER_NOT_FOUND'
+      });
+    }
+
+    if ((decoded.tokenVersion ?? 0) !== (user.tokenVersion ?? 0)) {
+      return res.status(401).json({
+        success: false,
+        message: 'Token has been revoked',
+        error: 'REVOKED_TOKEN'
       });
     }
 
@@ -55,9 +84,16 @@ const authenticateToken = async (req, res, next) => {
       });
     }
 
-    // Update last active timestamp
-    user.lastActive = new Date();
-    await user.save();
+    if (user.suspendedUntil && user.suspendedUntil > new Date()) {
+      return res.status(401).json({
+        success: false,
+        message: 'Account is suspended',
+        error: 'ACCOUNT_SUSPENDED'
+      });
+    }
+
+    // Throttled atomic lastActive update (> 60s old)
+    await touchLastActive(user);
 
     // Attach user to request object
     req.user = user;
@@ -73,7 +109,7 @@ const authenticateToken = async (req, res, next) => {
         error: 'INVALID_TOKEN'
       });
     }
-    
+
     if (error.name === 'TokenExpiredError') {
       return res.status(401).json({
         success: false,
@@ -97,6 +133,11 @@ const authenticateToken = async (req, res, next) => {
  */
 const optionalAuth = async (req, res, next) => {
   try {
+    if (!process.env.JWT_SECRET) {
+      req.user = null;
+      return next();
+    }
+
     const authHeader = req.headers.authorization;
     const token = extractTokenFromHeader(authHeader);
 
@@ -106,16 +147,26 @@ const optionalAuth = async (req, res, next) => {
     }
 
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    if (decoded.type !== 'access') {
+      req.user = null;
+      return next();
+    }
+
     const user = await User.findById(decoded.id).select('-password');
-    
-    if (user && user.isActive) {
+
+    const isValid = Boolean(
+      user &&
+      user.isActive &&
+      !(user.suspendedUntil && user.suspendedUntil > new Date()) &&
+      (decoded.tokenVersion ?? 0) === (user.tokenVersion ?? 0)
+    );
+
+    if (isValid) {
       req.user = user;
       req.token = token;
       req.tokenData = decoded;
-      
-      // Update last active
-      user.lastActive = new Date();
-      await user.save();
+
+      await touchLastActive(user);
     } else {
       req.user = null;
     }
@@ -130,48 +181,19 @@ const optionalAuth = async (req, res, next) => {
 
 /**
  * Anonymous authentication middleware
- * Allows anonymous users with valid anonymous IDs
+ * Requires a valid signed JWT (e.g., issued by /api/auth/anonymous);
+ * unsigned x-anonymous-id headers are rejected.
  */
 const allowAnonymous = async (req, res, next) => {
-  try {
-    // Check for anonymous ID in headers
-    const anonymousId = req.headers['x-anonymous-id'];
-    
-    if (anonymousId) {
-      // Validate anonymous ID format
-      const { validateAnonymousId } = require('../utils/security');
-      
-      if (validateAnonymousId(anonymousId)) {
-        // Find or create anonymous user record
-        let user = await User.findOne({ anonymousId });
-        
-        if (!user) {
-          // Create anonymous user record
-          user = new User({
-            anonymousId,
-            role: 'patient',
-            isActive: true,
-            isAnonymous: true
-          });
-          await user.save();
-        }
-
-        req.user = user;
-        req.isAnonymous = true;
-        return next();
-      }
+  return authenticateToken(req, res, (err) => {
+    if (err) {
+      return next(err);
     }
-
-    // Try regular authentication
-    await authenticateToken(req, res, next);
-  } catch (error) {
-    console.error('Anonymous authentication error:', error);
-    return res.status(401).json({
-      success: false,
-      message: 'Authentication required',
-      error: 'AUTH_REQUIRED'
-    });
-  }
+    if (req.user) {
+      req.isAnonymous = Boolean(req.user.anonymousId || req.user.preferences?.anonymousMode);
+    }
+    next();
+  });
 };
 
 module.exports = {

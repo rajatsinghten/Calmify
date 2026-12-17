@@ -157,6 +157,10 @@ const assessmentSchema = new mongoose.Schema({
     type: Boolean,
     default: false
   },
+  userHidden: {
+    type: Boolean,
+    default: false
+  },
   reviewedBy: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User'
@@ -187,8 +191,9 @@ assessmentSchema.methods.checkCrisisFlags = function() {
   const flags = [];
   
   // Check for suicidal ideation in PHQ-9 (question 9)
-  if (this.questionnaires['PHQ-9']) {
-    const question9 = this.questionnaires['PHQ-9'].questions.find(q => q.questionNumber === 9);
+  const phq9 = this.questionnaires && this.questionnaires['PHQ-9'];
+  if (phq9 && Array.isArray(phq9.questions)) {
+    const question9 = phq9.questions.find(q => q.questionNumber === 9);
     if (question9 && question9.selectedValue > 0) {
       flags.push({
         type: 'suicidal_ideation',
@@ -200,10 +205,14 @@ assessmentSchema.methods.checkCrisisFlags = function() {
     }
   }
   
-  // Check for severe symptoms in any questionnaire
-  Object.keys(this.questionnaires).forEach(type => {
-    const questionnaire = this.questionnaires[type];
-    if (questionnaire && questionnaire.severityLevel.level === 'Severe') {
+  // Check for severe symptoms in any questionnaire (including GHQ-12 'Severe distress')
+  ['GAD-7', 'PHQ-9', 'GHQ-12'].forEach(type => {
+    const questionnaire = this.questionnaires && this.questionnaires[type];
+    if (
+      questionnaire &&
+      questionnaire.severityLevel &&
+      ['Severe', 'Severe distress'].includes(questionnaire.severityLevel.level)
+    ) {
       flags.push({
         type: 'severe_symptoms',
         triggered: true,
@@ -225,13 +234,13 @@ assessmentSchema.methods.checkCrisisFlags = function() {
     });
   }
   
+  if (!this.overallResults) {
+    this.overallResults = {};
+  }
   this.overallResults.riskFlags = flags;
   
   // Flag for review if any high or critical risk flags are present
-  const highRiskFlags = flags.filter(flag => ['high', 'critical'].includes(flag.severity));
-  if (highRiskFlags.length > 0) {
-    this.flaggedForReview = true;
-  }
+  this.flaggedForReview = flags.some(flag => ['high', 'critical'].includes(flag.severity));
   
   return flags;
 };
@@ -258,13 +267,15 @@ assessmentSchema.statics.getHistoryForUser = function(userId, limit = 10) {
 
 // Pre-save middleware to calculate risk flags and overall severity
 assessmentSchema.pre('save', function(next) {
-  // Calculate time to complete
-  if (this.startedAt && this.completedAt && !this.timeToComplete) {
-    this.timeToComplete = Math.round((this.completedAt - this.startedAt) / 1000);
+  // Calculate/clamp non-negative time to complete
+  if (this.startedAt && this.completedAt && (this.timeToComplete === undefined || this.timeToComplete === null)) {
+    this.timeToComplete = Math.max(0, Math.round((this.completedAt - this.startedAt) / 1000));
+  } else if (typeof this.timeToComplete === 'number') {
+    this.timeToComplete = Number.isFinite(this.timeToComplete) ? Math.max(0, Math.round(this.timeToComplete)) : 0;
   }
   
   // Check for crisis flags
-  if (this.isModified('questionnaires') || this.isModified('functionalImpact')) {
+  if (this.isNew || this.isModified('questionnaires') || this.isModified('functionalImpact')) {
     this.checkCrisisFlags();
   }
   

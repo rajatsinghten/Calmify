@@ -63,7 +63,9 @@ aiChatSchema.index({ userId: 1, isActive: 1 });
 aiChatSchema.index({ lastMessageAt: -1 });
 aiChatSchema.index({ crisisDetected: 1 });
 
-// Method to add a message
+const MAX_STORED_MESSAGES = 200;
+
+// Method to add a message (with bounded message window to prevent unbounded document growth)
 aiChatSchema.methods.addMessage = function(role, content, crisisDetected = false) {
   this.messages.push({
     role,
@@ -71,15 +73,19 @@ aiChatSchema.methods.addMessage = function(role, content, crisisDetected = false
     crisisDetected,
     timestamp: new Date()
   });
-  
+
+  if (this.messages.length > MAX_STORED_MESSAGES) {
+    this.messages = this.messages.slice(-MAX_STORED_MESSAGES);
+  }
+
   this.lastMessageAt = new Date();
-  this.messageCount = this.messages.length;
-  
+  this.messageCount = (this.messageCount || 0) + 1;
+
   // Update crisis detection if any message has crisis
   if (crisisDetected) {
     this.crisisDetected = true;
   }
-  
+
   // Auto-generate title from first user message if not set
   if (!this.title || this.title === 'New Chat') {
     const firstUserMessage = this.messages.find(m => m.role === 'user');
@@ -87,7 +93,7 @@ aiChatSchema.methods.addMessage = function(role, content, crisisDetected = false
       this.title = this.generateTitleFromMessage(firstUserMessage.content);
     }
   }
-  
+
   return this.save();
 };
 
@@ -107,7 +113,8 @@ aiChatSchema.methods.generateTitleFromMessage = function(message) {
 
 // Method to get recent messages for context
 aiChatSchema.methods.getRecentMessages = function(limit = 20) {
-  return this.messages.slice(-limit);
+  const safeLimit = Math.min(MAX_STORED_MESSAGES, Math.max(1, parseInt(limit, 10) || 20));
+  return this.messages.slice(-safeLimit);
 };
 
 // Method to mark as inactive
@@ -116,25 +123,36 @@ aiChatSchema.methods.markInactive = function() {
   return this.save();
 };
 
-// Static method to get user's chat history (only closed/inactive chats)
+// Static method to get user's chat history (closed/inactive chats)
 aiChatSchema.statics.getUserChatHistory = function(userId, limit = 20) {
+  const safeLimit = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
   return this.find({ userId, isActive: false })
     .sort({ lastMessageAt: -1 })
-    .limit(limit)
+    .limit(safeLimit)
     .select('title lastMessageAt messageCount crisisDetected createdAt');
 };
 
 // Static method to get active chat for user
 aiChatSchema.statics.getActiveChat = function(userId) {
   return this.findOne({ userId, isActive: true })
+    .sort({ lastMessageAt: -1 })
     .select('_id title lastMessageAt messageCount crisisDetected createdAt messages');
 };
 
-// Static method to create new chat
-aiChatSchema.statics.createNewChat = function(userId, title = 'New Chat') {
+// Static method to create new chat, marking prior active chats inactive
+aiChatSchema.statics.createNewChat = async function(userId, title = 'New Chat') {
+  await this.updateMany(
+    { userId, isActive: true },
+    { $set: { isActive: false } }
+  );
+
+  const sanitizedTitle = (typeof title === 'string' && title.trim())
+    ? title.trim().slice(0, 200)
+    : 'New Chat';
+
   return this.create({
     userId,
-    title,
+    title: sanitizedTitle,
     messages: [],
     isActive: true,
     messageCount: 0

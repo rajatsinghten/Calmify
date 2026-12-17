@@ -139,15 +139,63 @@ questionnaireSchema.statics.findByType = function(type) {
 
 // Pre-save validation
 questionnaireSchema.pre('save', function(next) {
-  // Ensure scoring rules cover the full range
-  const maxRuleScore = Math.max(...this.scoringRules.map(rule => rule.maxScore));
-  if (maxRuleScore !== this.maxScore) {
-    return next(new Error('Scoring rules must cover the full score range'));
+  if (typeof this.maxScore !== 'number' || !Number.isFinite(this.maxScore) || this.maxScore <= 0) {
+    return next(new Error('maxScore must be a positive number'));
   }
-  
+
+  if (!Array.isArray(this.questions) || this.questions.length === 0) {
+    return next(new Error('Questionnaire must contain at least one question'));
+  }
+
+  const seenQuestionNumbers = new Set();
+  for (const question of this.questions) {
+    if (!Number.isInteger(question.questionNumber) || question.questionNumber < 1) {
+      return next(new Error('Each questionNumber must be a positive integer'));
+    }
+    if (seenQuestionNumbers.has(question.questionNumber)) {
+      return next(new Error(`Duplicate questionNumber: ${question.questionNumber}`));
+    }
+    seenQuestionNumbers.add(question.questionNumber);
+
+    if (!Array.isArray(question.options) || question.options.length < 2) {
+      return next(new Error(`Question ${question.questionNumber} must have at least 2 options`));
+    }
+    for (const opt of question.options) {
+      if (typeof opt.value !== 'number' || !Number.isFinite(opt.value) || opt.value < 0) {
+        return next(new Error(`Question ${question.questionNumber} has invalid negative or non-numeric option value`));
+      }
+    }
+  }
+
+  if (!Array.isArray(this.scoringRules) || this.scoringRules.length === 0) {
+    return next(new Error('Questionnaire must contain at least one scoring rule'));
+  }
+
+  const sortedRules = [...this.scoringRules].sort((a, b) => a.minScore - b.minScore || a.maxScore - b.maxScore);
+  for (let i = 0; i < sortedRules.length; i++) {
+    const rule = sortedRules[i];
+    if (
+      !Number.isInteger(rule.minScore) ||
+      !Number.isInteger(rule.maxScore) ||
+      rule.minScore < 0 ||
+      rule.maxScore < rule.minScore
+    ) {
+      return next(new Error('Each scoring rule must have valid integer minScore <= maxScore >= 0'));
+    }
+    if (i === 0 && rule.minScore !== 0) {
+      return next(new Error('Scoring rules must start at 0'));
+    }
+    if (i > 0 && rule.minScore !== sortedRules[i - 1].maxScore + 1) {
+      return next(new Error('Scoring rules must be contiguous and non-overlapping'));
+    }
+    if (i === sortedRules.length - 1 && rule.maxScore !== this.maxScore) {
+      return next(new Error('Scoring rules must cover the full score range up to maxScore'));
+    }
+  }
+
   // Ensure question numbers are sequential
   this.questions.sort((a, b) => a.questionNumber - b.questionNumber);
-  
+
   next();
 });
 

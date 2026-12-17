@@ -40,6 +40,14 @@ const resultSchema = new mongoose.Schema({
     min: 0,
     max: 100
   },
+  binaryScore: {
+    type: Number,
+    min: 0
+  },
+  maxBinaryScore: {
+    type: Number,
+    min: 0
+  },
   severityLevel: {
     level: {
       type: String,
@@ -60,16 +68,32 @@ const resultSchema = new mongoose.Schema({
       enum: ['mood', 'anxiety', 'general_health', 'cognitive', 'behavioral', 'somatic']
     },
     score: Number,
-    maxScore: Number
+    maxScore: Number,
+    averageScore: {
+      type: Number,
+      min: 0
+    }
   }],
   riskFlags: [{
     type: {
       type: String,
-      enum: ['suicidal_ideation', 'self_harm', 'severe_symptoms', 'crisis_indicators']
+      enum: [
+        'suicidal_ideation',
+        'self_harm',
+        'severe_symptoms',
+        'crisis_indicators',
+        'panic_indicators',
+        'psychological_distress'
+      ]
     },
     triggered: Boolean,
     questionNumber: Number,
-    response: String
+    response: String,
+    severity: {
+      type: String,
+      enum: ['low', 'moderate', 'high', 'critical'],
+      default: 'moderate'
+    }
   }]
 });
 
@@ -159,45 +183,100 @@ responseSchema.methods.isComplete = function() {
 // Method to calculate time to complete
 responseSchema.methods.calculateTimeToComplete = function() {
   if (this.startedAt && this.completedAt) {
-    return Math.round((this.completedAt - this.startedAt) / 1000); // in seconds
+    return Math.max(0, Math.round((this.completedAt - this.startedAt) / 1000)); // in seconds
   }
   return null;
 };
 
-// Method to check for risk flags
+// Method to check for risk flags (preserving ScorerFactory flags and severities)
 responseSchema.methods.checkRiskFlags = function() {
-  const flags = [];
-  
-  // Check for suicidal ideation (PHQ-9 question 9)
-  if (this.questionnaireType === 'PHQ-9') {
-    const suicidalIdeationAnswer = this.answers.find(answer => answer.questionNumber === 9);
-    if (suicidalIdeationAnswer && suicidalIdeationAnswer.selectedValue > 0) {
-      flags.push({
-        type: 'suicidal_ideation',
-        triggered: true,
-        questionNumber: 9,
-        response: suicidalIdeationAnswer.selectedText
+  if (!this.result) {
+    return [];
+  }
+
+  const flagMap = new Map();
+  const severityRank = { low: 1, moderate: 2, high: 3, critical: 4 };
+
+  const upsertFlag = (flag) => {
+    if (!flag || !flag.type) return;
+    const key = `${flag.type}:${flag.questionNumber ?? ''}`;
+    const existing = flagMap.get(key);
+    const nextSeverity = flag.severity || existing?.severity || 'moderate';
+
+    if (!existing) {
+      flagMap.set(key, {
+        type: flag.type,
+        triggered: flag.triggered !== undefined ? Boolean(flag.triggered) : true,
+        questionNumber: flag.questionNumber ?? null,
+        response: flag.response,
+        severity: nextSeverity
+      });
+    } else {
+      const existingRank = severityRank[existing.severity] || 0;
+      const nextRank = severityRank[nextSeverity] || 0;
+      flagMap.set(key, {
+        type: existing.type,
+        triggered: Boolean(existing.triggered || flag.triggered),
+        questionNumber: existing.questionNumber ?? flag.questionNumber ?? null,
+        response: flag.response || existing.response,
+        severity: nextRank >= existingRank ? nextSeverity : existing.severity
+      });
+    }
+  };
+
+  // Preserve any existing risk flags computed by ScorerFactory
+  if (Array.isArray(this.result.riskFlags)) {
+    for (const existingFlag of this.result.riskFlags) {
+      upsertFlag({
+        type: existingFlag.type,
+        triggered: existingFlag.triggered,
+        questionNumber: existingFlag.questionNumber,
+        response: existingFlag.response,
+        severity: existingFlag.severity
       });
     }
   }
-  
-  // Check for severe symptoms based on total score
-  if (this.result && this.result.severityLevel.level === 'severe') {
-    flags.push({
+
+  // Check for suicidal ideation (PHQ-9 question 9)
+  if (this.questionnaireType === 'PHQ-9' && Array.isArray(this.answers)) {
+    const suicidalIdeationAnswer = this.answers.find(answer => answer.questionNumber === 9);
+    if (suicidalIdeationAnswer && suicidalIdeationAnswer.selectedValue > 0) {
+      upsertFlag({
+        type: 'suicidal_ideation',
+        triggered: true,
+        questionNumber: 9,
+        response: suicidalIdeationAnswer.selectedText,
+        severity: suicidalIdeationAnswer.selectedValue >= 2 ? 'critical' : 'high'
+      });
+    }
+  }
+
+  // Check for severe or moderately severe symptoms based on severity level
+  const level = this.result.severityLevel?.level;
+  if (level === 'severe') {
+    upsertFlag({
       type: 'severe_symptoms',
       triggered: true,
       questionNumber: null,
-      response: `Total score: ${this.result.totalScore}`
+      response: `Total score: ${this.result.totalScore}`,
+      severity: 'high'
+    });
+  } else if (level === 'moderately_severe') {
+    upsertFlag({
+      type: 'severe_symptoms',
+      triggered: true,
+      questionNumber: null,
+      response: `Moderately severe symptoms (total score: ${this.result.totalScore})`,
+      severity: 'moderate'
     });
   }
-  
+
+  const flags = Array.from(flagMap.values());
   this.result.riskFlags = flags;
-  
-  // Flag for review if any risk flags are present
-  if (flags.length > 0) {
-    this.flaggedForReview = true;
-  }
-  
+
+  // Flag for review if any triggered risk flags are present
+  this.flaggedForReview = flags.some(flag => flag.triggered);
+
   return flags;
 };
 
@@ -227,10 +306,16 @@ responseSchema.statics.getHistoryForUser = function(userId, questionnaireType = 
 
 // Pre-save middleware
 responseSchema.pre('save', function(next) {
-  // Set completion time when status changes to completed
-  if (this.isModified('status') && this.status === 'completed' && !this.completedAt) {
-    this.completedAt = new Date();
-    this.timeToComplete = this.calculateTimeToComplete();
+  // Set completion time when status changes to completed (even if completedAt was set prior to save)
+  if (this.isModified('status') && this.status === 'completed') {
+    if (!this.completedAt) {
+      this.completedAt = new Date();
+    }
+    if (this.timeToComplete === undefined || this.timeToComplete === null) {
+      this.timeToComplete = this.calculateTimeToComplete();
+    } else if (typeof this.timeToComplete === 'number') {
+      this.timeToComplete = Math.max(0, Math.round(this.timeToComplete));
+    }
   }
   
   // Check for risk flags when result is calculated

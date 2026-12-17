@@ -1,9 +1,41 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const { CrisisAlert, User, Session, Message } = require('../models');
 const { auth } = require('../utils');
 const crisisDetection = require('../utils/crisisDetection');
 
 const router = express.Router();
+
+const SESSION_SEVERITIES = ['mild', 'moderate', 'severe', 'critical'];
+const SESSION_SEVERITY_RANK = { mild: 1, moderate: 2, severe: 3, critical: 4 };
+const ALERT_SEVERITIES = ['low', 'medium', 'high', 'critical'];
+const ALERT_SEVERITY_RANK = { low: 1, medium: 2, high: 3, critical: 4 };
+const HELPER_TYPES = ['chatbot', 'peer', 'counselor'];
+const HELPER_TYPE_RANK = { chatbot: 1, peer: 2, counselor: 3 };
+const VALID_RESPONSE_ACTIONS = ['contacted-user', 'contacted-emergency', 'escalated', 'counseling-session', 'no-action'];
+const ALERT_COOLDOWN_MS = 60 * 1000;
+
+const isDev = () => process.env.NODE_ENV === 'development';
+
+const sendServerError = (res, message, error) => {
+  const payload = { error: message };
+  if (isDev() && error) {
+    payload.details = error.message;
+  }
+  return res.status(500).json(payload);
+};
+
+const sanitizeUserIfAnonymous = (userObj) => {
+  if (!userObj || typeof userObj !== 'object') return userObj;
+  if (userObj.preferences?.anonymousMode) {
+    return {
+      _id: userObj._id,
+      anonymousId: userObj.anonymousId || `anon_${userObj._id}`,
+      preferences: { anonymousMode: true }
+    };
+  }
+  return userObj;
+};
 
 // Escalate a session to higher priority or different helper type
 router.post('/escalate',
@@ -18,6 +50,32 @@ router.post('/escalate',
         });
       }
 
+      if (!mongoose.Types.ObjectId.isValid(sessionId)) {
+        return res.status(400).json({ error: 'Invalid session ID' });
+      }
+
+      if (typeof newSeverity !== 'string' || !SESSION_SEVERITIES.includes(newSeverity)) {
+        return res.status(400).json({
+          error: `Invalid newSeverity. Must be one of: ${SESSION_SEVERITIES.join(', ')}`
+        });
+      }
+
+      if (typeof reason !== 'string' || !reason.trim() || reason.length > 500) {
+        return res.status(400).json({
+          error: 'Reason must be a non-empty string up to 500 characters'
+        });
+      }
+
+      if (targetHelperType !== undefined && (typeof targetHelperType !== 'string' || !HELPER_TYPES.includes(targetHelperType))) {
+        return res.status(400).json({
+          error: `Invalid targetHelperType. Must be one of: ${HELPER_TYPES.join(', ')}`
+        });
+      }
+
+      if (requestedCounselorId !== undefined && requestedCounselorId !== null && !mongoose.Types.ObjectId.isValid(requestedCounselorId)) {
+        return res.status(400).json({ error: 'Invalid requestedCounselorId' });
+      }
+
       // Find the session
       const session = await Session.findById(sessionId);
       if (!session) {
@@ -29,12 +87,43 @@ router.post('/escalate',
       // Verify user has access to escalate this session
       const isPatient = session.patientId.toString() === req.user._id.toString();
       const isHelper = session.helperId && session.helperId.toString() === req.user._id.toString();
-      const isCounselor = req.user.role === 'counselor' || req.user.role === 'admin';
+      const isCounselorOrAdmin = req.user.role === 'counselor' || req.user.role === 'admin';
       
-      if (!isPatient && !isHelper && !isCounselor) {
+      if (!isPatient && !isHelper && !isCounselorOrAdmin) {
         return res.status(403).json({
           error: 'Not authorized to escalate this session'
         });
+      }
+
+      // Disallow escalating closed sessions
+      if (session.status === 'closed') {
+        return res.status(400).json({
+          error: 'Cannot escalate a closed session'
+        });
+      }
+
+      // Enforce monotonic severity escalation for non-counselor/non-admin callers
+      if (!isCounselorOrAdmin) {
+        const currentSevRank = SESSION_SEVERITY_RANK[session.severity] || 0;
+        const targetSevRank = SESSION_SEVERITY_RANK[newSeverity] || 0;
+        const currentHelperRank = HELPER_TYPE_RANK[session.helperType] || 0;
+        const targetHelperRank = targetHelperType ? (HELPER_TYPE_RANK[targetHelperType] || 0) : currentHelperRank;
+
+        if (targetSevRank < currentSevRank) {
+          return res.status(400).json({
+            error: `Cannot downgrade session severity from '${session.severity}' to '${newSeverity}'`
+          });
+        }
+        if (targetHelperType && targetHelperRank < currentHelperRank) {
+          return res.status(400).json({
+            error: `Cannot downgrade helperType from '${session.helperType}' to '${targetHelperType}'`
+          });
+        }
+        if (targetSevRank === currentSevRank && targetHelperRank <= currentHelperRank) {
+          return res.status(400).json({
+            error: 'Escalation must increase severity or helper tier'
+          });
+        }
       }
 
       // Store previous state
@@ -47,65 +136,70 @@ router.post('/escalate',
         session.helperType = targetHelperType;
       }
       session.status = 'escalated';
-      
-      // Add escalation to history
-      session.escalationHistory.push({
+
+      session.metadata = session.metadata || {};
+      session.metadata.escalationReason = reason.trim();
+
+      const escalationEntry = {
+        _id: new mongoose.Types.ObjectId(),
         escalatedBy: req.user._id,
         escalatedAt: new Date(),
         previousSeverity,
         newSeverity,
         previousHelperType,
         newHelperType: targetHelperType || session.helperType,
-        reason,
-        notes
-      });
+        reason: reason.trim(),
+        notes: typeof notes === 'string' ? notes.trim() : undefined
+      };
 
-      await session.save();
+      if (!Array.isArray(session.metadata.escalationHistory)) {
+        session.metadata.escalationHistory = [];
+      }
+      session.metadata.escalationHistory.push(escalationEntry);
 
-      // If escalating to counselor and a specific counselor is requested
+      // Do not allow patients/peers to overwrite session.helperId directly via requestedCounselorId;
+      // record valid counselor preference in metadata only
+      let validRequestedCounselor = false;
       if (targetHelperType === 'counselor' && requestedCounselorId) {
-        const counselor = await User.findById(requestedCounselorId);
+        const counselor = await User.findById(requestedCounselorId).select('_id role isActive');
         if (counselor && counselor.role === 'counselor' && counselor.isActive) {
-          session.helperId = requestedCounselorId;
-          await session.save();
+          session.metadata.requestedCounselorId = counselor._id;
+          validRequestedCounselor = true;
         }
       }
 
+      await session.save();
+
       // Create escalation message
       const escalationMessage = new Message({
-        sessionId: sessionId,
+        sessionId,
         senderId: req.user._id,
-        message: `Session escalated: ${reason}. New severity: ${newSeverity}${targetHelperType ? `, Helper type: ${targetHelperType}` : ''}`,
+        message: `Session escalated: ${reason.trim()}. New severity: ${newSeverity}${targetHelperType ? `, Helper type: ${targetHelperType}` : ''}`,
         senderRole: req.user.role,
         messageType: 'escalation',
         metadata: {
-          escalation: {
-            previousSeverity,
-            newSeverity,
-            reason,
-            escalatedBy: req.user._id
-          }
+          urgencyLevel: newSeverity === 'critical' ? 'critical' : newSeverity === 'severe' ? 'high' : 'medium'
         }
       });
 
       await escalationMessage.save();
 
-      // Estimate response time based on severity
-      const estimatedResponseTime = newSeverity === 'critical' ? 120 : newSeverity === 'high' ? 300 : 600;
+      // Estimate response time based on canonical severity
+      const estimatedResponseTime = newSeverity === 'critical' ? 120 : newSeverity === 'severe' ? 300 : 600;
 
       res.json({
         message: 'Session escalated successfully',
         escalation: {
-          _id: session.escalationHistory[session.escalationHistory.length - 1]._id,
-          sessionId: sessionId,
+          _id: escalationEntry._id,
+          sessionId,
           escalatedBy: req.user._id,
           escalatedTo: targetHelperType || session.helperType,
           previousSeverity,
           newSeverity,
-          reason,
-          createdAt: new Date(),
+          reason: reason.trim(),
+          createdAt: escalationEntry.escalatedAt,
           estimatedResponseTime,
-          priority: newSeverity === 'critical' ? 1 : newSeverity === 'high' ? 2 : 3
+          priority: newSeverity === 'critical' ? 1 : newSeverity === 'severe' ? 2 : 3
         },
         session: {
           _id: session._id,
@@ -116,16 +210,14 @@ router.post('/escalate',
         },
         notifications: {
           crisisTeamAlerted: newSeverity === 'critical',
-          counselorAssigned: requestedCounselorId ? true : false,
+          counselorRequested: validRequestedCounselor,
+          counselorAssigned: Boolean(session.helperId),
           supervisorNotified: newSeverity === 'critical'
         }
       });
     } catch (error) {
-      console.error('Session escalation error:', error);
-      res.status(500).json({
-        error: 'Failed to escalate session',
-        details: error.message
-      });
+      console.error('Session escalation error:', error.message);
+      return sendServerError(res, 'Failed to escalate session', error);
     }
   }
 );
@@ -137,31 +229,72 @@ router.post('/alert',
     try {
       const { sessionId, severity = 'critical', description, location } = req.body;
 
-      if (!description || description.trim().length === 0) {
+      if (typeof description !== 'string' || description.trim().length === 0 || description.trim().length > 2000) {
         return res.status(400).json({
-          error: 'Crisis description is required'
+          error: 'Crisis description must be a non-empty string up to 2000 characters'
+        });
+      }
+
+      if (typeof severity !== 'string' || !ALERT_SEVERITIES.includes(severity)) {
+        return res.status(400).json({
+          error: `Invalid severity. Must be one of: ${ALERT_SEVERITIES.join(', ')}`
         });
       }
 
       // Verify session if provided
       let session = null;
-      if (sessionId) {
+      if (sessionId !== undefined && sessionId !== null) {
+        if (!mongoose.Types.ObjectId.isValid(sessionId)) {
+          return res.status(400).json({ error: 'Invalid session ID' });
+        }
+
         session = await Session.findById(sessionId);
         if (!session) {
           return res.status(404).json({
             error: 'Session not found'
           });
         }
-        
+
         // Verify user has access to session
         const isPatient = session.patientId.toString() === req.user._id.toString();
         const isHelper = session.helperId && session.helperId.toString() === req.user._id.toString();
-        
+
         if (!isPatient && !isHelper) {
           return res.status(403).json({
             error: 'Not authorized to create alert for this session'
           });
         }
+
+        // Disallow reopening closed sessions
+        if (session.status === 'closed') {
+          return res.status(400).json({
+            error: 'Cannot trigger alert or escalate a closed session'
+          });
+        }
+      }
+
+      // Per-user cooldown / active-alert deduplication
+      const cooldownSince = new Date(Date.now() - ALERT_COOLDOWN_MS);
+      const recentAlertQuery = {
+        user: req.user._id,
+        status: { $in: ['pending', 'acknowledged', 'in-progress'] },
+        createdAt: { $gte: cooldownSince }
+      };
+      if (sessionId) {
+        recentAlertQuery.session = sessionId;
+      }
+
+      const existingRecentAlert = await CrisisAlert.findOne(recentAlertQuery).sort({ createdAt: -1 });
+      if (existingRecentAlert) {
+        const retryAfterSeconds = Math.max(
+          1,
+          Math.ceil((ALERT_COOLDOWN_MS - (Date.now() - existingRecentAlert.createdAt.getTime())) / 1000)
+        );
+        return res.status(429).json({
+          error: 'A crisis alert was recently submitted. Responders have been notified.',
+          alertId: existingRecentAlert._id,
+          retryAfterSeconds
+        });
       }
 
       // Create crisis alert
@@ -169,36 +302,36 @@ router.post('/alert',
         user: req.user._id,
         session: sessionId || null,
         type: 'user-report',
-        severity: severity,
+        severity,
         triggerContent: {
-          text: description
+          text: description.trim()
         },
         metadata: {
-          userLocation: location || {},
+          userLocation: (location && typeof location === 'object') ? location : {},
           autoGenerated: false
         }
       });
 
       await alert.save();
-      await alert.populate('user', 'username email profile anonymousId');
+      await alert.populate('user', 'username email profile anonymousId preferences');
 
       // Get all available crisis responders
       const availableResponders = await User.find({
         role: { $in: ['counselor', 'admin'] },
         isActive: true,
         isOnline: true
-      }).select('_id username profile role');
+      }).select('_id role');
 
-      // Send notifications to all available responders
-      await crisisDetection.sendEmergencyNotifications(alert);
+      // Send notifications to all available responders (including Socket.IO broadcast)
+      const io = req.app?.get ? req.app.get('io') : null;
+      await crisisDetection.sendEmergencyNotifications(alert, io);
 
-      // If session exists, escalate it
-      if (session) {
+      // If open session exists, escalate it
+      if (session && session.status !== 'closed') {
         await session.escalateSession('critical', 'Crisis alert triggered by user');
-        
-        // Create system message in session
+
         const systemMessage = new Message({
-          sessionId: sessionId,
+          sessionId,
           senderId: req.user._id,
           message: 'CRISIS ALERT: Emergency services have been notified. Help is on the way.',
           senderRole: 'system',
@@ -227,11 +360,8 @@ router.post('/alert',
         }
       });
     } catch (error) {
-      console.error('Crisis alert error:', error);
-      res.status(500).json({
-        error: 'Failed to send crisis alert',
-        details: error.message
-      });
+      console.error('Crisis alert error:', error.message);
+      return sendServerError(res, 'Failed to send crisis alert', error);
     }
   }
 );
@@ -242,14 +372,14 @@ router.get('/responders',
   auth.requireCounselorOrAdmin,
   async (req, res) => {
     try {
-      const { includeOffline = false } = req.query;
+      const showOffline = req.query.includeOffline === 'true';
 
       const query = {
         role: { $in: ['counselor', 'admin'] },
         isActive: true
       };
 
-      if (!includeOffline) {
+      if (!showOffline) {
         query.isOnline = true;
       }
 
@@ -279,11 +409,8 @@ router.get('/responders',
         totalOnline: respondersWithAlerts.filter(r => r.isOnline).length
       });
     } catch (error) {
-      console.error('Get responders error:', error);
-      res.status(500).json({
-        error: 'Failed to get responders',
-        details: error.message
-      });
+      console.error('Get responders error:', error.message);
+      return sendServerError(res, 'Failed to get responders', error);
     }
   }
 );
@@ -302,9 +429,25 @@ router.post('/respond',
         });
       }
 
+      if (!mongoose.Types.ObjectId.isValid(alertId)) {
+        return res.status(400).json({ error: 'Invalid alert ID' });
+      }
+
+      if (typeof action !== 'string' || !VALID_RESPONSE_ACTIONS.includes(action)) {
+        return res.status(400).json({
+          error: 'Invalid action specified'
+        });
+      }
+
+      if (notes !== undefined && (typeof notes !== 'string' || notes.length > 1000)) {
+        return res.status(400).json({
+          error: 'Notes must be a string of at most 1000 characters'
+        });
+      }
+
       const alert = await CrisisAlert.findById(alertId)
-        .populate('user', 'username profile anonymousId email')
-        .populate('session', 'status helperType');
+        .populate('user', 'username profile anonymousId email preferences')
+        .populate('session', 'status helperType helperId');
 
       if (!alert) {
         return res.status(404).json({
@@ -312,24 +455,37 @@ router.post('/respond',
         });
       }
 
-      // Acknowledge alert if not already assigned
-      if (alert.status === 'pending') {
-        await alert.acknowledge(req.user._id);
-      }
-
-      // Process the response action
-      const validActions = ['contacted-user', 'contacted-emergency', 'escalated', 'counseling-session', 'no-action'];
-      if (!validActions.includes(action)) {
+      if (alert.status === 'resolved' || alert.status === 'false-positive') {
         return res.status(400).json({
-          error: 'Invalid action specified'
+          error: `Alert is already closed with status '${alert.status}'`
         });
       }
 
-      // Update alert with response
+      if (
+        alert.assignedTo &&
+        alert.assignedTo.toString() !== req.user._id.toString() &&
+        req.user.role !== 'admin'
+      ) {
+        return res.status(403).json({
+          error: 'Alert is already assigned to another responder'
+        });
+      }
+
+      // Acknowledge alert if pending
+      if (alert.status === 'pending') {
+        alert.assignedTo = req.user._id;
+      }
+
+      alert.response = alert.response || {};
       alert.response.respondedBy = req.user._id;
       alert.response.respondedAt = new Date();
       alert.response.action = action;
-      alert.response.notes = notes;
+      if (notes !== undefined) {
+        alert.response.notes = notes;
+      }
+
+      alert.metadata = alert.metadata || {};
+      alert.metadata.emergencyServices = alert.metadata.emergencyServices || {};
 
       if (contactEmergencyServices) {
         alert.metadata.emergencyServices.contacted = true;
@@ -350,21 +506,27 @@ router.post('/respond',
 
       await alert.save();
 
-      // If there's an associated session, update it
+      // If there's an associated non-closed session, claim it atomically if unassigned
       if (alert.session) {
-        const session = await Session.findById(alert.session);
-        if (session) {
-          // Assign responder as helper if not already assigned
-          if (!session.helperId) {
-            session.helperId = req.user._id;
-            session.helperType = 'counselor';
-            session.status = 'active';
-            await session.save();
-          }
+        const linkedSessionId = alert.session._id || alert.session;
+        const session = await Session.findOneAndUpdate(
+          { _id: linkedSessionId, status: { $ne: 'closed' }, helperId: null },
+          {
+            $set: {
+              helperId: req.user._id,
+              helperType: 'counselor',
+              status: 'active',
+              acceptedAt: new Date(),
+              startedAt: new Date()
+            }
+          },
+          { new: true }
+        );
 
-          // Create response message in session
+        const activeSession = session || await Session.findById(linkedSessionId);
+        if (activeSession && activeSession.status !== 'closed') {
           const responseMessage = new Message({
-            sessionId: alert.session,
+            sessionId: linkedSessionId,
             senderId: req.user._id,
             message: `Crisis response initiated by ${req.user.username}. You are now receiving immediate support.`,
             senderRole: 'counselor',
@@ -387,16 +549,13 @@ router.post('/respond',
           respondedBy: req.user.username,
           respondedAt: alert.response.respondedAt
         },
-        nextSteps: action === 'contacted-emergency' ? 
-          'Emergency services have been contacted' :
-          'Continue monitoring the situation'
+        nextSteps: action === 'contacted-emergency'
+          ? 'Emergency services have been contacted'
+          : 'Continue monitoring the situation'
       });
     } catch (error) {
-      console.error('Crisis response error:', error);
-      res.status(500).json({
-        error: 'Failed to record crisis response',
-        details: error.message
-      });
+      console.error('Crisis response error:', error.message);
+      return sendServerError(res, 'Failed to record crisis response', error);
     }
   }
 );
@@ -408,6 +567,10 @@ router.get('/active',
   async (req, res) => {
     try {
       const { assignedToMe = false, severity } = req.query;
+
+      if (severity !== undefined && (typeof severity !== 'string' || !ALERT_SEVERITIES.includes(severity))) {
+        return res.status(400).json({ error: 'Invalid severity filter' });
+      }
 
       const query = {
         status: { $in: ['pending', 'acknowledged', 'in-progress'] }
@@ -422,34 +585,41 @@ router.get('/active',
       }
 
       const alerts = await CrisisAlert.find(query)
-        .populate('user', 'username profile anonymousId')
+        .populate('user', 'username profile anonymousId preferences')
         .populate('session', 'status helperType')
         .populate('assignedTo', 'username profile')
-        .sort({ 
-          severity: -1, // Critical first
-          createdAt: 1   // Older first within same severity
-        });
+        .sort({ createdAt: 1 });
 
-      // Add time since creation to each alert
-      const alertsWithTime = alerts.map(alert => ({
-        ...alert.toObject(),
-        minutesSinceCreated: Math.round((new Date() - alert.createdAt) / (1000 * 60))
-      }));
+      // Sort numerically by severity priority (critical > high > medium > low), then oldest first
+      alerts.sort((a, b) => {
+        const rankDiff = (ALERT_SEVERITY_RANK[b.severity] || 0) - (ALERT_SEVERITY_RANK[a.severity] || 0);
+        if (rankDiff !== 0) return rankDiff;
+        return new Date(a.createdAt) - new Date(b.createdAt);
+      });
+
+      const now = Date.now();
+      const alertsWithTime = alerts.map(alert => {
+        const obj = alert.toObject();
+        if (obj.user && typeof obj.user === 'object') {
+          obj.user = sanitizeUserIfAnonymous(obj.user);
+        }
+        return {
+          ...obj,
+          minutesSinceCreated: Math.round((now - new Date(alert.createdAt).getTime()) / (1000 * 60))
+        };
+      });
 
       res.json({
         alerts: alertsWithTime,
-        totalActive: alerts.length,
-        criticalCount: alerts.filter(a => a.severity === 'critical').length,
-        assignedToUser: assignedToMe === 'true' ? 
-          alerts.filter(a => a.assignedTo && a.assignedTo._id.toString() === req.user._id.toString()).length :
-          null
+        totalActive: alertsWithTime.length,
+        criticalCount: alertsWithTime.filter(a => a.severity === 'critical').length,
+        assignedToUser: assignedToMe === 'true'
+          ? alertsWithTime.filter(a => a.assignedTo && a.assignedTo._id.toString() === req.user._id.toString()).length
+          : null
       });
     } catch (error) {
-      console.error('Get active alerts error:', error);
-      res.status(500).json({
-        error: 'Failed to get active alerts',
-        details: error.message
-      });
+      console.error('Get active alerts error:', error.message);
+      return sendServerError(res, 'Failed to get active alerts', error);
     }
   }
 );

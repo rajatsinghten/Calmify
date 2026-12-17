@@ -1,8 +1,11 @@
 const express = require('express');
 const router = express.Router();
+const mongoose = require('mongoose');
 const Questionnaire = require('../models/Questionnaire');
 const { authenticateToken } = require('../middleware/auth');
-const { validateRequest, questionnaireValidation } = require('../utils/validation');
+const { validateRequest, validateObjectIdParam, questionnaireValidation } = require('../utils/validation');
+
+const ALLOWED_QUESTIONNAIRE_TYPES = ['PHQ-9', 'GAD-7', 'GHQ-12', 'GHQ-28'];
 
 /**
  * @route   POST /api/questionnaires
@@ -94,13 +97,21 @@ router.post('/',
  */
 router.get('/', authenticateToken, async (req, res) => {
   try {
-    const { type, includeInactive = false } = req.query;
-    
+    const { type, includeInactive } = req.query;
+
     const filter = {};
-    if (type) {
+    if (type !== undefined) {
+      if (typeof type !== 'string' || !ALLOWED_QUESTIONNAIRE_TYPES.includes(type)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid questionnaire type'
+        });
+      }
       filter.type = type;
     }
-    if (!includeInactive || includeInactive === 'false') {
+
+    const allowInactive = req.user.role === 'admin' && includeInactive === 'true';
+    if (!allowInactive) {
       filter.isActive = true;
     }
 
@@ -144,7 +155,7 @@ router.get('/', authenticateToken, async (req, res) => {
  * @desc    Get a specific questionnaire by ID
  * @access  Authenticated users
  */
-router.get('/:id', authenticateToken, async (req, res) => {
+router.get('/:id', authenticateToken, validateObjectIdParam('id'), async (req, res) => {
   try {
     const { id } = req.params;
     const { includeScoring = false } = req.query;
@@ -218,6 +229,13 @@ router.get('/type/:type', authenticateToken, async (req, res) => {
     const { type } = req.params;
     const { includeScoring = false } = req.query;
 
+    if (!ALLOWED_QUESTIONNAIRE_TYPES.includes(type)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid questionnaire type'
+      });
+    }
+
     const questionnaire = await Questionnaire.findByType(type);
     
     if (!questionnaire) {
@@ -276,6 +294,7 @@ router.get('/type/:type', authenticateToken, async (req, res) => {
  */
 router.put('/:id',
   authenticateToken,
+  validateObjectIdParam('id'),
   questionnaireValidation.update,
   validateRequest,
   async (req, res) => {
@@ -289,7 +308,12 @@ router.put('/:id',
       }
 
       const { id } = req.params;
-      const updates = req.body;
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid questionnaire ID'
+        });
+      }
 
       const questionnaire = await Questionnaire.findById(id);
       if (!questionnaire) {
@@ -299,8 +323,40 @@ router.put('/:id',
         });
       }
 
-      // Update questionnaire
-      Object.assign(questionnaire, updates);
+      // Explicitly whitelist updatable fields to prevent mass assignment
+      const updatableFields = [
+        'name',
+        'description',
+        'instructions',
+        'questions',
+        'scoringRules',
+        'maxScore',
+        'version',
+        'isActive'
+      ];
+      for (const field of updatableFields) {
+        if (req.body[field] !== undefined) {
+          questionnaire[field] = req.body[field];
+        }
+      }
+
+      if (req.body.metadata && typeof req.body.metadata === 'object' && !Array.isArray(req.body.metadata)) {
+        questionnaire.metadata = questionnaire.metadata || {};
+        if (req.body.metadata.timeToComplete !== undefined) {
+          questionnaire.metadata.timeToComplete = req.body.metadata.timeToComplete;
+        }
+        if (Array.isArray(req.body.metadata.validatedPopulation)) {
+          questionnaire.metadata.validatedPopulation = req.body.metadata.validatedPopulation;
+        }
+        if (
+          req.body.metadata.psychometricProperties &&
+          typeof req.body.metadata.psychometricProperties === 'object' &&
+          !Array.isArray(req.body.metadata.psychometricProperties)
+        ) {
+          questionnaire.metadata.psychometricProperties = req.body.metadata.psychometricProperties;
+        }
+      }
+
       await questionnaire.save();
 
       res.status(200).json({
@@ -323,9 +379,16 @@ router.put('/:id',
 
     } catch (error) {
       console.error('Error updating questionnaire:', error);
-      res.status(500).json({
+      const isValidationError =
+        error.name === 'ValidationError' ||
+        error.message?.includes('Scoring rules') ||
+        error.message?.includes('questionNumber') ||
+        error.message?.includes('maxScore') ||
+        error.message?.includes('option value') ||
+        error.message?.includes('at least');
+      res.status(isValidationError ? 400 : 500).json({
         success: false,
-        message: 'Failed to update questionnaire',
+        message: isValidationError ? error.message : 'Failed to update questionnaire',
         error: process.env.NODE_ENV === 'development' ? error.message : undefined
       });
     }
@@ -337,7 +400,7 @@ router.put('/:id',
  * @desc    Deactivate a questionnaire (soft delete)
  * @access  Admin only
  */
-router.delete('/:id', authenticateToken, async (req, res) => {
+router.delete('/:id', authenticateToken, validateObjectIdParam('id'), async (req, res) => {
   try {
     // Check if user has admin privileges
     if (req.user.role !== 'admin') {
@@ -388,7 +451,7 @@ router.delete('/:id', authenticateToken, async (req, res) => {
  * @desc    Get questionnaire preview without questions (for display purposes)
  * @access  Public (no authentication required)
  */
-router.get('/:id/preview', async (req, res) => {
+router.get('/:id/preview', validateObjectIdParam('id'), async (req, res) => {
   try {
     const { id } = req.params;
 

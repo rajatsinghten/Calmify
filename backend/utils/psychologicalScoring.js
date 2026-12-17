@@ -47,7 +47,10 @@ class BaseScorer {
         const category = question.category || 'general_health';
         const categoryData = categoryMap.get(category);
         categoryData.score += answer.selectedValue;
-        categoryData.maxScore += Math.max(...question.options.map(opt => opt.value));
+        const maxOpt = Array.isArray(question.options) && question.options.length > 0
+          ? question.options.reduce((max, opt) => Math.max(max, Number(opt.value) || 0), 0)
+          : 0;
+        categoryData.maxScore += maxOpt;
         categoryData.questionCount++;
       }
     });
@@ -78,14 +81,19 @@ class BaseScorer {
    */
   async calculateResults(questionnaire, answers) {
     const totalScore = this.calculateTotalScore(answers);
-    const percentageScore = (totalScore / questionnaire.maxScore) * 100;
+    const maxScore = typeof questionnaire.maxScore === 'number' && Number.isFinite(questionnaire.maxScore) && questionnaire.maxScore > 0
+      ? questionnaire.maxScore
+      : 0;
+    const percentageScore = maxScore > 0
+      ? Math.min(100, Math.max(0, (totalScore / maxScore) * 100))
+      : 0;
     const severityLevel = questionnaire.getSeverityLevel(totalScore);
     const categoryScores = this.calculateCategoryScores(answers, questionnaire.questions);
     const riskFlags = this.checkRiskIndicators(answers);
 
     return {
       totalScore,
-      maxPossibleScore: questionnaire.maxScore,
+      maxPossibleScore: maxScore,
       percentageScore: Math.round(percentageScore * 100) / 100,
       severityLevel,
       categoryScores,
@@ -114,18 +122,27 @@ class PHQ9Scorer extends BaseScorer {
         triggered: true,
         questionNumber: 9,
         response: suicidalIdeationAnswer.selectedText,
-        severity: suicidalIdeationAnswer.selectedValue >= 2 ? 'high' : 'moderate'
+        severity: suicidalIdeationAnswer.selectedValue >= 2 ? 'critical' : 'high'
       });
     }
 
-    // Check for severe depressive symptoms (score >= 20)
+    // Check for severe or moderately severe depressive symptoms
     const totalScore = this.calculateTotalScore(answers);
     if (totalScore >= 20) {
       flags.push({
         type: 'severe_symptoms',
         triggered: true,
         questionNumber: null,
-        response: `Severe depression indicated (score: ${totalScore})`
+        response: `Severe depression indicated (score: ${totalScore})`,
+        severity: 'high'
+      });
+    } else if (totalScore >= 15) {
+      flags.push({
+        type: 'severe_symptoms',
+        triggered: true,
+        questionNumber: null,
+        response: `Moderately severe depression indicated (score: ${totalScore})`,
+        severity: 'moderate'
       });
     }
 
@@ -163,7 +180,8 @@ class GAD7Scorer extends BaseScorer {
         type: 'severe_symptoms',
         triggered: true,
         questionNumber: null,
-        response: `Severe anxiety indicated (score: ${totalScore})`
+        response: `Severe anxiety indicated (score: ${totalScore})`,
+        severity: 'high'
       });
     }
 
@@ -178,7 +196,8 @@ class GAD7Scorer extends BaseScorer {
         type: 'panic_indicators',
         triggered: true,
         questionNumber: null,
-        response: 'High scores on panic-related symptoms'
+        response: 'High scores on panic-related symptoms',
+        severity: 'moderate'
       });
     }
 
@@ -212,12 +231,14 @@ class GHQScorer extends BaseScorer {
     
     // Check for general psychological distress
     const threshold = this.version === 'GHQ-12' ? 4 : 6;
+    const highThreshold = this.version === 'GHQ-12' ? 8 : 14;
     if (binaryScore >= threshold) {
       flags.push({
         type: 'psychological_distress',
         triggered: true,
         questionNumber: null,
-        response: `Significant psychological distress indicated (binary score: ${binaryScore})`
+        response: `Significant psychological distress indicated (binary score: ${binaryScore})`,
+        severity: binaryScore >= highThreshold ? 'high' : 'moderate'
       });
     }
 
@@ -306,29 +327,44 @@ class AggregateScorer {
       return {
         totalResponses: 0,
         averageScore: 0,
+        minScore: 0,
+        maxScore: 0,
         severityDistribution: {},
-        riskFlagged: 0
+        riskFlagged: 0,
+        riskPercentage: 0
       };
     }
 
     const totalResponses = responses.length;
-    const totalScore = responses.reduce((sum, response) => sum + response.result.totalScore, 0);
-    const averageScore = totalScore / totalResponses;
+    let totalScore = 0;
+    let validScoreCount = 0;
+    let minScore = Infinity;
+    let maxScore = -Infinity;
+    let riskFlagged = 0;
+    const severityDistribution = {};
 
-    // Calculate severity distribution
-    const severityDistribution = responses.reduce((dist, response) => {
-      const level = response.result.severityLevel.level;
-      dist[level] = (dist[level] || 0) + 1;
-      return dist;
-    }, {});
+    for (const response of responses) {
+      const score = response?.result?.totalScore;
+      if (typeof score === 'number' && Number.isFinite(score)) {
+        totalScore += score;
+        if (score < minScore) minScore = score;
+        if (score > maxScore) maxScore = score;
+        validScoreCount++;
+      }
 
-    // Count risk-flagged responses
-    const riskFlagged = responses.filter(response => response.flaggedForReview).length;
+      const level = response?.result?.severityLevel?.level || 'unknown';
+      severityDistribution[level] = (severityDistribution[level] || 0) + 1;
 
-    // Calculate score ranges
-    const scores = responses.map(r => r.result.totalScore);
-    const minScore = Math.min(...scores);
-    const maxScore = Math.max(...scores);
+      if (response.flaggedForReview) {
+        riskFlagged++;
+      }
+    }
+
+    const averageScore = validScoreCount > 0 ? totalScore / validScoreCount : 0;
+    if (validScoreCount === 0) {
+      minScore = 0;
+      maxScore = 0;
+    }
 
     return {
       totalResponses,
