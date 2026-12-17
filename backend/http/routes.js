@@ -1,7 +1,14 @@
+const { createIdentityRouter } = require('@calmify/identity');
+const { createMessagingRouter } = require('@calmify/messaging');
+const { auth, jwt, validation } = require('../utils');
+const { processMessageForCrisis } = require('../utils/crisisDetection');
+const { accounts } = require('../infrastructure/repositories/accounts');
+const { messaging } = require('../infrastructure/repositories/messaging');
+
 // Route groups mark domain ownership while the API still runs in one process.
 const routeGroups = {
   identity: {
-    auth: require('@calmify/identity')
+    auth: createIdentityRouter({ accounts, auth, jwt, validation })
   },
   care: {
     sessions: require('../routes/sessions'),
@@ -12,7 +19,7 @@ const routeGroups = {
     notes: require('../routes/notes')
   },
   messaging: {
-    messages: require('@calmify/messaging')
+    messages: createMessagingRouter({ persistence: messaging, auth, validation, processMessageForCrisis })
   },
   safety: {
     crisis: require('../routes/crisis'),

@@ -1,19 +1,10 @@
 import jwt from 'jsonwebtoken';
 import type { Socket } from 'socket.io';
-import type { Types } from 'mongoose';
-const { User } = require('../../../../models');
+import type { MessagingPersistence, SocketAccount } from '../persistence';
 
 export interface AuthenticatedSocket extends Socket {
   userId: string;
-  user: {
-    _id: Types.ObjectId;
-    id?: string;
-    username: string;
-    role: string;
-    profile?: unknown;
-    anonymousId?: string;
-    preferences?: { anonymousMode?: boolean };
-  };
+  user: SocketAccount;
   currentSession?: string | null;
   lastCrisisAlertAt: number;
   lastSessionAction: number;
@@ -21,7 +12,7 @@ export interface AuthenticatedSocket extends Socket {
   messageTimestamps: number[];
 }
 
-export const authenticateSocket = async (socket: Socket, next: (error?: Error) => void) => {
+export const createSocketAuthenticator = (persistence: Pick<MessagingPersistence, 'findSocketAccount'>) => async (socket: Socket, next: (error?: Error) => void) => {
   try {
     const token = socket.handshake.auth && socket.handshake.auth.token;
 
@@ -34,7 +25,7 @@ export const authenticateSocket = async (socket: Socket, next: (error?: Error) =
       return next(new Error('Authentication error: Invalid token type'));
     }
 
-    const user = await User.findById(decoded.id).select('-password');
+    const user = await persistence.findSocketAccount(decoded.id);
 
     if (!user || !user.isActive) {
       return next(new Error('Authentication error: Invalid user'));

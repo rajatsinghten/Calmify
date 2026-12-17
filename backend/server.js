@@ -4,12 +4,21 @@ const { port, validateStartupConfig } = require('./config/runtime');
 const { createApp } = require('./http/app');
 const { connectDB, connectWithRetry, disconnectDB, isMongoConnected } = require('./infrastructure/mongo');
 const { attachRealtimeGateway } = require('@calmify/messaging/realtime');
+const { messaging } = require('./infrastructure/repositories/messaging');
+const { corsOriginValidator } = require('./config/cors');
+const { processMessageForCrisis } = require('./utils/crisisDetection');
+const aiChatbot = require('./utils/aiChatbot');
 const NotificationService = require('./utils/notificationService');
 
 let shuttingDown = false;
 const app = createApp({ isReady: () => !shuttingDown && isMongoConnected() });
 const server = http.createServer(app);
-const io = attachRealtimeGateway(server);
+const io = attachRealtimeGateway(server, {
+  persistence: messaging,
+  corsOriginValidator,
+  processMessageForCrisis,
+  generateAIResponse: (...args) => aiChatbot.generateAIResponse(...args)
+});
 
 app.set('io', io);
 app.set('notificationService', new NotificationService(io));
