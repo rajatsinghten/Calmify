@@ -1,4 +1,7 @@
-const { CrisisAlert, Message, User, Session } = require('../models');
+const { care } = require('../infrastructure/repositories/care');
+const { messaging } = require('../infrastructure/repositories/messaging');
+const { safety } = require('../infrastructure/repositories/safety');
+const { CrisisAlert, User, Session } = require('../models');
 
 // Crisis keywords with confidence weights
 const CRISIS_KEYWORDS = {
@@ -215,7 +218,7 @@ const maskUserForNotification = (user) => {
 // Create crisis alert
 const createCrisisAlert = async (messageId, userId, sessionId, analysis) => {
   try {
-    const alert = new CrisisAlert({
+    const alert = await safety.createAlert({
       user: userId,
       session: sessionId || undefined,
       message: messageId || undefined,
@@ -226,8 +229,6 @@ const createCrisisAlert = async (messageId, userId, sessionId, analysis) => {
         confidence: analysis.confidence
       }
     });
-
-    await alert.save();
     
     // Populate user data for notification
     await alert.populate('user', 'username email profile preferences anonymousId');
@@ -273,7 +274,7 @@ const notifyCounselors = async (alert, io = null) => {
     alert.metadata = alert.metadata || {};
     alert.metadata.counselorNotificationAttempts = io ? availableCounselors.length : 0;
     if (typeof alert.save === 'function') {
-      await alert.save();
+      await safety.saveAlert(alert);
     }
   } catch (error) {
     console.error('Error notifying counselors:', error.message);
@@ -300,7 +301,7 @@ const sendEmergencyNotifications = async (alert, io = null) => {
 
     // Create a canonical system message in the session if linked to a session
     if (sessionId && userId) {
-      const systemMessage = new Message({
+      await messaging.createMessage({
         sessionId,
         senderId: userId,
         message: 'Crisis alert triggered. A counselor has been automatically notified and will reach out soon. If this is an immediate emergency, please contact emergency services at 911 or the crisis hotline at 988.',
@@ -310,8 +311,6 @@ const sendEmergencyNotifications = async (alert, io = null) => {
           urgencyLevel: 'critical'
         }
       });
-
-      await systemMessage.save();
     }
 
     // Notify all available counselors
@@ -367,7 +366,7 @@ const createCriticalCounselorRequest = async (alert) => {
       
       // If existing session is not critical, escalate it
       if (existingSession.severity !== 'critical') {
-        await existingSession.escalateSession('critical', 'Automatic crisis escalation triggered');
+        await care.escalateLoadedSession(existingSession, 'critical', 'Automatic crisis escalation triggered');
         console.log(`✅ Escalated existing session ${existingSession._id} to critical`);
       }
       
@@ -375,7 +374,7 @@ const createCriticalCounselorRequest = async (alert) => {
     }
 
     // Create new critical counselor session
-    const crisisSession = new Session({
+    const crisisSession = await care.createSession({
       patientId: userId,
       helperId: null, // Will be assigned when counselor accepts
       helperType: 'counselor',
@@ -390,8 +389,6 @@ const createCriticalCounselorRequest = async (alert) => {
         emergencyContacted: false
       }
     });
-
-    await crisisSession.save();
     await crisisSession.populate('patientId', 'username profile anonymousId preferences');
 
     console.log(`🚨 Created CRITICAL counselor session ${crisisSession._id} for user ${userId}`);
@@ -402,7 +399,7 @@ const createCriticalCounselorRequest = async (alert) => {
     alert.metadata.counselorSessionId = crisisSession._id;
     alert.metadata.crisisConfidence = confidence;
     alert.metadata.triggerKeywordsCount = keywords.length;
-    await alert.save();
+    await safety.saveAlert(alert);
 
     return crisisSession;
   } catch (error) {
@@ -432,19 +429,9 @@ const processMessageForCrisis = async (message) => {
       message.metadata.urgencyLevel = analysis.severity;
 
       if (typeof message.flagForCrisis === 'function') {
-        await message.flagForCrisis(analysis.severity, keywordStrings, analysis.confidence);
-      } else {
-        message.crisisDetection = {
-          ...(message.crisisDetection || {}),
-          isCrisis: true,
-          flagged: true,
-          confidence: analysis.confidence,
-          keywords: keywordStrings,
-          severity: analysis.severity
-        };
-        if (typeof message.save === 'function') {
-          await message.save();
-        }
+        message.crisisDetection = await messaging.flagForCrisis(
+          message._id, analysis.severity, keywordStrings, analysis.confidence
+        );
       }
 
       const senderId = message.senderId?._id || message.senderId || message.sender?._id || message.sender;

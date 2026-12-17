@@ -1,3 +1,4 @@
+const { safety } = require('../infrastructure/repositories/safety');
 const express = require('express');
 const mongoose = require('mongoose');
 const { CrisisAlert, User, Session } = require('../models');
@@ -169,11 +170,7 @@ router.post('/:alertId/acknowledge',
         });
       }
 
-      const alert = await CrisisAlert.findOneAndUpdate(
-        { _id: req.params.alertId, status: 'pending' },
-        { $set: { status: 'acknowledged', assignedTo: req.user._id } },
-        { new: true }
-      ).populate('user', 'username email profile preferences anonymousId');
+      const alert = await safety.acknowledgePendingAlert(req.params.alertId, req.user._id);
 
       if (!alert) {
         return res.status(400).json({
@@ -246,7 +243,7 @@ router.post('/:alertId/resolve',
         });
       }
 
-      await alert.resolve(req.user._id, action, notes, {
+      await safety.resolveAlert(alert, req.user._id, action, notes, {
         followUpRequired: Boolean(followUpRequired && parsedFollowUpDate),
         followUpDate: parsedFollowUpDate
       });
@@ -307,14 +304,14 @@ router.post('/:alertId/escalate',
         });
       }
 
-      await alert.escalate(newSeverity, reason || '', req.user._id);
+      await safety.escalateAlert(alert, newSeverity, reason || '', req.user._id);
 
       if (reason) {
         alert.response = alert.response || {};
         const noteLine = `Escalated by ${req.user.username}: ${reason}`;
         const combined = alert.response.notes ? `${alert.response.notes}\n${noteLine}` : noteLine;
         alert.response.notes = combined.slice(0, 1000);
-        await alert.save();
+        await safety.saveAlert(alert);
       }
 
       await alert.populate('user', 'username email profile preferences anonymousId');
@@ -368,7 +365,7 @@ router.post('/create',
         return res.status(400).json({ error: 'Alert description is required' });
       }
 
-      const alert = new CrisisAlert({
+      const alert = await safety.createAlert({
         user: userId,
         session: sessionId || undefined,
         type: type || 'counselor-escalation',
@@ -378,8 +375,6 @@ router.post('/create',
         },
         assignedTo: req.user._id
       });
-
-      await alert.save();
       await alert.populate('user', 'username email profile preferences anonymousId');
 
       if (severity === 'critical' || severity === 'high') {

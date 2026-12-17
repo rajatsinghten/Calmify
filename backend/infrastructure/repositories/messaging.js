@@ -38,6 +38,12 @@ const messaging = {
   async createMessage(input) {
     return snapshot(await Message.create(input));
   },
+  async flagForCrisis(messageId, severity, keywords, confidence) {
+    const message = await Message.findById(messageId).orFail();
+    message.set('metadata.urgencyLevel', severity);
+    await message.flagForCrisis(severity, keywords, confidence);
+    return snapshot(message.crisisDetection);
+  },
   async populateMessage(record, reply) {
     const message = await Message.findById(record._id).orFail();
     await message.populate('senderId', participantFields);

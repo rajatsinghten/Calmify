@@ -1,3 +1,4 @@
+const { safety } = require('../infrastructure/repositories/safety');
 /**
  * Urgent Response Workflow System
  * Immediate crisis response protocols with safety checks and escalation
@@ -720,7 +721,7 @@ class UrgentResponseWorkflow {
   async saveWorkflowRecord(workflow, report) {
     if (!workflow.crisisAlert?._id) return;
     try {
-      await CrisisAlert.findByIdAndUpdate(workflow.crisisAlert._id, {
+      await safety.updateAlert(workflow.crisisAlert._id, {
         $set: {
           'metadata.resolvedReason': report.completionReason
         }

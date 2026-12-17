@@ -1,3 +1,4 @@
+const { care } = require('../infrastructure/repositories/care');
 const User = require('../models/User');
 const Session = require('../models/Session');
 
@@ -718,7 +719,7 @@ async function rematchSession(sessionId, reason = 'helper-unavailable') {
       session.metadata.matchReasons = matchResult.matchReasons;
     }
 
-    await session.save();
+    await care.saveSession(session);
     return matchResult;
   } catch (error) {
     console.error('Error rematching session:', error);

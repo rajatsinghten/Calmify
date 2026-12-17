@@ -1,6 +1,9 @@
+const { care } = require('../infrastructure/repositories/care');
+const { messaging } = require('../infrastructure/repositories/messaging');
+const { safety } = require('../infrastructure/repositories/safety');
 const express = require('express');
 const mongoose = require('mongoose');
-const { Message, Session, User } = require('../models');
+const { Session, User } = require('../models');
 const { auth } = require('../utils');
 const aiChatbot = require('../utils/aiChatbot');
 const crisisDetection = require('../utils/crisisDetection');
@@ -64,7 +67,7 @@ router.post('/message',
       }
 
       // Create patient message
-      const patientMessage = new Message({
+      const patientMessage = await messaging.createMessage({
         sessionId,
         senderId: req.user._id,
         message: trimmedMessage,
@@ -72,20 +75,12 @@ router.post('/message',
         messageType: 'text'
       });
 
-      await patientMessage.save();
-
       // Process message for crisis detection
       let crisisAlert = null;
       try {
-        const crisisResult = await crisisDetection.processMessageForCrisis(patientMessage);
+        const crisisResult = await safety.processStoredMessageForCrisis(patientMessage._id);
         if (crisisResult.alert) {
           crisisAlert = crisisResult.alert;
-
-          await patientMessage.flagForCrisis(
-            crisisResult.analysis.severity,
-            crisisResult.analysis.keywords.map(k => k.keyword),
-            crisisResult.analysis.confidence
-          );
         }
       } catch (crisisError) {
         console.error('Crisis detection error:', crisisError);
@@ -98,7 +93,7 @@ router.post('/message',
         req.user
       );
 
-      const botMessage = new Message({
+      const botMessage = await messaging.createMessage({
         sessionId,
         senderId: req.user._id, // In production, this would be a bot user ID
         message: aiResponseData.content.text,
@@ -107,11 +102,9 @@ router.post('/message',
         metadata: aiResponseData.metadata
       });
 
-      await botMessage.save();
-
       // If crisis detected, potentially escalate session
       if (crisisAlert && crisisAlert.severity === 'critical') {
-        await session.escalateSession('critical', 'Crisis detected by AI chatbot');
+        await care.escalateLoadedSession(session, 'critical', 'Crisis detected by AI chatbot');
       }
 
       res.json({
@@ -498,17 +491,15 @@ router.post('/escalate',
         session.status = 'active';
         session.metadata = session.metadata || {};
         session.metadata.escalationReason = sanitizedReason;
-        await session.save();
+        await care.saveSession(session);
 
-        const systemMessage = new Message({
+        await messaging.createMessage({
           sessionId,
           senderId: req.user._id,
           message: `Session escalated to ${preferredHelperType}. ${availableHelper.username} will assist you shortly.`,
           senderRole: 'system',
           messageType: 'escalation'
         });
-
-        await systemMessage.save();
 
         res.json({
           message: 'Session escalated successfully',
@@ -524,7 +515,7 @@ router.post('/escalate',
         session.status = 'waiting';
         session.metadata = session.metadata || {};
         session.metadata.escalationReason = sanitizedReason;
-        await session.save();
+        await care.saveSession(session);
 
         res.json({
           message: 'Added to support queue',

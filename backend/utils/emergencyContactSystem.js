@@ -1,9 +1,10 @@
+const { safety } = require('../infrastructure/repositories/safety');
 /**
  * Emergency Contact Integration System
  * External helpline integration and automated escalation
  */
 
-const { User, CrisisAlert } = require('../models');
+const { User } = require('../models');
 
 class EmergencyContactSystem {
   constructor() {
@@ -567,7 +568,7 @@ class EmergencyContactSystem {
     try {
       if (!crisisAlert?._id) return;
 
-      await CrisisAlert.findByIdAndUpdate(crisisAlert._id, {
+      await safety.updateAlert(crisisAlert._id, {
         $set: {
           'metadata.emergencyServices.contacted': true,
           'metadata.emergencyServices.contactedAt': new Date(),

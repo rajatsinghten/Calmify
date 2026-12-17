@@ -4,6 +4,37 @@ const { snapshot } = require('./snapshot');
 const participantFields = 'username profile anonymousId role preferences';
 
 const care = {
+  // Legacy handlers still hold hydrated sessions for reads and response rendering.
+  createSession(input) {
+    return Session.create(input);
+  },
+  saveSession(session) {
+    return session.save();
+  },
+  endSession(session, ...details) {
+    return session.endSession(...details);
+  },
+  escalateLoadedSession(session, severity, reason, options) {
+    return session.escalateSession(severity, reason, options);
+  },
+  acceptWaitingSession(id, allowedTypes, assignment) {
+    return Session.findOneAndUpdate(
+      { _id: id, status: 'waiting', helperId: null, helperType: { $in: allowedTypes } },
+      { $set: assignment },
+      { new: true }
+    );
+  },
+  claimCrisisSession(id, counselorId) {
+    const now = new Date();
+    return Session.findOneAndUpdate(
+      { _id: id, status: { $ne: 'closed' }, helperId: null },
+      { $set: { helperId: counselorId, helperType: 'counselor', status: 'active', acceptedAt: now, startedAt: now } },
+      { new: true }
+    );
+  },
+  updateWaitingTime(id, waitingTime) {
+    return Session.updateOne({ _id: id }, { $set: { waitingTime } });
+  },
   async listSessionIds(userId, statuses) {
     const sessions = await Session.find({
       $or: [{ patientId: userId }, { helperId: userId }],

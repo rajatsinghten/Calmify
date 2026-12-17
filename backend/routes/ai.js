@@ -1,3 +1,5 @@
+const { care } = require('../infrastructure/repositories/care');
+const { safety } = require('../infrastructure/repositories/safety');
 const express = require('express');
 const mongoose = require('mongoose');
 const rateLimit = require('express-rate-limit');
@@ -155,7 +157,7 @@ router.post('/chat',
           alert.type = 'ai-detection';
           alert.metadata = alert.metadata || {};
           alert.metadata.aiChatId = chat._id;
-          await alert.save();
+          await safety.saveAlert(alert);
 
           if (typeof crisisDetection.sendEmergencyNotifications === 'function') {
             await crisisDetection.sendEmergencyNotifications(alert, req.app.get('io'));
