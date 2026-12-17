@@ -1,7 +1,7 @@
 // Route groups mark domain ownership while the API still runs in one process.
 const routeGroups = {
   identity: {
-    auth: require('../modules/identity/routes')
+    auth: require('@calmify/identity')
   },
   care: {
     sessions: require('../routes/sessions'),
@@ -12,7 +12,7 @@ const routeGroups = {
     notes: require('../routes/notes')
   },
   messaging: {
-    messages: require('../routes/messages')
+    messages: require('@calmify/messaging')
   },
   safety: {
     crisis: require('../routes/crisis'),

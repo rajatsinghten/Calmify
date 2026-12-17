@@ -1,12 +1,12 @@
-const crypto = require('crypto');
-const express = require('express');
-const rateLimit = require('express-rate-limit');
-const { User } = require('../../models');
-const { jwt, auth, validation } = require('../../utils');
+import crypto from 'node:crypto';
+import express from 'express';
+import rateLimit, { type Options } from 'express-rate-limit';
+const { User } = require('../../../models');
+const { jwt, auth, validation } = require('../../../utils');
 
 const router = express.Router();
 
-const authLimit = (windowMs, max, options = {}) => rateLimit({
+const authLimit = (windowMs: number, max: number, options: Partial<Options> = {}) => rateLimit({
   windowMs,
   max,
   standardHeaders: true,
@@ -27,11 +27,11 @@ const registerLimit = authLimit(60 * 60_000, 10);
 const anonymousLimit = authLimit(60 * 60_000, 20);
 const refreshLimit = authLimit(15 * 60_000, 60);
 
-const devErrorDetails = (error) => (
-  process.env.NODE_ENV === 'development' ? error.message : undefined
+const devErrorDetails = (error: unknown) => (
+  process.env.NODE_ENV === 'development' && error instanceof Error ? error.message : undefined
 );
 
-const hashRefreshToken = (token) => (
+const hashRefreshToken = (token: string) => (
   crypto.createHash('sha256').update(token).digest('hex')
 );
 
@@ -526,4 +526,4 @@ router.put('/profile',
   }
 );
 
-module.exports = router;
+export = router;

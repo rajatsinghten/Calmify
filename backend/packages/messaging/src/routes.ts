@@ -1,28 +1,28 @@
-const express = require('express');
-const mongoose = require('mongoose');
-const { Message, Session } = require('../models');
-const { auth, validation } = require('../utils');
+import express, { type Response } from 'express';
+import mongoose from 'mongoose';
+const { Message, Session } = require('../../../models');
+const { auth, validation } = require('../../../utils');
 
 let crisisDetection = null;
 try {
-  crisisDetection = require('../utils/crisisDetection');
+  crisisDetection = require('../../../utils/crisisDetection');
 } catch (error) {
-  console.warn('Crisis detection utility unavailable:', error.message);
+  console.warn('Crisis detection utility unavailable:', (error instanceof Error ? error.message : String(error)));
 }
 
 const router = express.Router();
 
-function sendError(res, status, message, error = null) {
-  const payload = { error: message };
-  if (process.env.NODE_ENV === 'development' && error) {
+function sendError(res: Response, status: number, message: string, error?: unknown) {
+  const payload: { error: string; details?: string } = { error: message };
+  if (process.env.NODE_ENV === 'development' && error instanceof Error) {
     payload.details = error.message;
   }
   return res.status(status).json(payload);
 }
 
-function parsePagination(query, defaultLimit = 50, maxLimit = 100) {
-  const parsedPage = parseInt(query.page, 10);
-  const parsedLimit = parseInt(query.limit, 10);
+function parsePagination(query: { page?: unknown; limit?: unknown }, defaultLimit = 50, maxLimit = 100) {
+  const parsedPage = parseInt(String(query.page), 10);
+  const parsedLimit = parseInt(String(query.limit), 10);
   const page = Number.isFinite(parsedPage) && parsedPage >= 1 ? parsedPage : 1;
   const limit = Number.isFinite(parsedLimit) && parsedLimit >= 1
     ? Math.min(parsedLimit, maxLimit)
@@ -34,7 +34,7 @@ function parsePagination(query, defaultLimit = 50, maxLimit = 100) {
   };
 }
 
-function extractNormalizedText(body) {
+function extractNormalizedText(body: { message?: unknown; content?: { text?: unknown } }) {
   if (typeof body.message === 'string') {
     return body.message.trim();
   }
@@ -44,7 +44,21 @@ function extractNormalizedText(body) {
   return '';
 }
 
-function sanitizeMessageForViewer(messageDoc, viewerUser) {
+type MessageRecord = {
+  senderId?: unknown;
+  replyTo?: { metadata?: { isDeleted?: boolean }; message?: string; senderId?: unknown } | mongoose.Types.ObjectId;
+};
+
+type StoredMessage = MessageRecord & {
+  toObject(): MessageRecord;
+  readBy: Array<{ user?: mongoose.Types.ObjectId }>;
+  markAsRead(userId: mongoose.Types.ObjectId): Promise<unknown>;
+};
+
+function sanitizeMessageForViewer(
+  messageDoc: MessageRecord & { toObject?: () => MessageRecord },
+  viewerUser: Express.Request["user"]
+) {
   if (!messageDoc) return messageDoc;
   const obj = typeof messageDoc.toObject === 'function' ? messageDoc.toObject() : { ...messageDoc };
 
@@ -52,7 +66,7 @@ function sanitizeMessageForViewer(messageDoc, viewerUser) {
     obj.senderId = Session.sanitizeUserForViewer(obj.senderId, viewerUser);
   }
 
-  if (obj.replyTo && typeof obj.replyTo === 'object') {
+  if (obj.replyTo && typeof obj.replyTo === 'object' && !(obj.replyTo instanceof mongoose.Types.ObjectId)) {
     if (obj.replyTo.metadata && obj.replyTo.metadata.isDeleted) {
       obj.replyTo.message = '[deleted]';
     }
@@ -64,7 +78,8 @@ function sanitizeMessageForViewer(messageDoc, viewerUser) {
   return obj;
 }
 
-function canAccessSession(session, user) {
+type UserReference = mongoose.Types.ObjectId | { _id: mongoose.Types.ObjectId };
+function canAccessSession(session: { patientId?: UserReference; helperId?: UserReference }, user: Express.Request["user"]) {
   if (!session || !user) return false;
   const userId = user._id.toString();
   const patientId = session.patientId && (session.patientId._id ? session.patientId._id.toString() : session.patientId.toString());
@@ -88,7 +103,7 @@ router.get('/unread-count',
         status: { $in: ['active', 'escalated'] }
       }).select('_id');
 
-      const sessionIds = sessions.map(s => s._id);
+      const sessionIds = sessions.map((s: { _id: mongoose.Types.ObjectId }) => s._id);
 
       const unreadCount = sessionIds.length === 0
         ? 0
@@ -133,7 +148,7 @@ router.get('/session/:sessionId',
         });
       }
 
-      const query = {
+      const query: mongoose.FilterQuery<StoredMessage> = {
         sessionId: sessionId,
         'metadata.isDeleted': false
       };
@@ -147,7 +162,7 @@ router.get('/session/:sessionId',
         query.createdAt = { $lt: new Date(before) };
       }
 
-      const messages = await Message.find(query)
+      const messages: StoredMessage[] = await Message.find(query)
         .populate('senderId', 'username profile anonymousId role preferences')
         .populate({
           path: 'replyTo',
@@ -481,4 +496,4 @@ router.post('/:messageId/react',
   }
 );
 
-module.exports = router;
+export = router;

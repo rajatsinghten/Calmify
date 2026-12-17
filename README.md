@@ -35,7 +35,7 @@ Run the seed script below against a local Calmify database. It creates missing d
    ```
 2. Install dependencies:
    ```bash
-   npm install
+   npm ci --include=dev
    ```
 3. Copy `.env.example` to `.env`. Set two distinct JWT secrets and point `MONGODB_URI` at your running MongoDB instance. The Groq key is optional for local authentication.
 4. Optionally create demo users in your local database:

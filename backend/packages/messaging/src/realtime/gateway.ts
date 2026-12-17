@@ -1,14 +1,14 @@
-const socketIo = require('socket.io');
-const mongoose = require('mongoose');
-const { User, Session, Message, CrisisAlert } = require('../../../models');
-const crisisDetection = require('../../../utils/crisisDetection');
-const aiChatbot = require('../../../utils/aiChatbot');
-const { corsOriginValidator } = require('../../../config/cors');
-const { authenticateSocket } = require('./authenticate');
+import type { Server as HttpServer } from 'node:http';
+import { Server } from 'socket.io';
+import mongoose from 'mongoose';
+const { User, Session, Message, CrisisAlert } = require('../../../../models');
+const crisisDetection = require('../../../../utils/crisisDetection');
+const aiChatbot = require('../../../../utils/aiChatbot');
+const { corsOriginValidator } = require('../../../../config/cors');
+import { authenticateSocket, type AuthenticatedSocket } from './authenticate';
 
 // Helper to mask user identity when anonymousMode is enabled
-const sanitizeSocketUser = (user) => {
-  if (!user) return null;
+const sanitizeSocketUser = (user: AuthenticatedSocket["user"]) => {
   const isAnon = !!user.preferences?.anonymousMode && user.role === 'patient';
   return {
     _id: user._id ? user._id.toString() : user.id,
@@ -20,10 +20,10 @@ const sanitizeSocketUser = (user) => {
 
 const isDevEnv = () => process.env.NODE_ENV === 'development';
 
-const SEVERITY_ORDER = { mild: 1, moderate: 2, severe: 3, critical: 4 };
+const SEVERITY_ORDER: Record<string, number> = { mild: 1, moderate: 2, severe: 3, critical: 4 };
 
-function attachRealtimeGateway(server) {
-  const io = socketIo(server, {
+export function attachRealtimeGateway(server: HttpServer) {
+  const io = new Server(server, {
     cors: {
       origin: corsOriginValidator,
       methods: ["GET", "POST"],
@@ -34,11 +34,12 @@ function attachRealtimeGateway(server) {
   io.use(authenticateSocket);
   // Socket.io connection handling
   io.on('connection', async (socket) => {
+    const client = socket as AuthenticatedSocket;
     // Update user online status and join personal notification room
-    socket.join(`user_${socket.userId}`);
+    client.join(`user_${client.userId}`);
 
     try {
-      await User.findByIdAndUpdate(socket.userId, {
+      await User.findByIdAndUpdate(client.userId, {
         isOnline: true,
         lastActive: new Date()
       });
@@ -50,43 +51,43 @@ function attachRealtimeGateway(server) {
     try {
       const userSessions = await Session.find({
         $or: [
-          { patientId: socket.userId },
-          { helperId: socket.userId }
+          { patientId: client.userId },
+          { helperId: client.userId }
         ],
         status: { $in: ['active', 'waiting', 'escalated'] }
       });
 
-      userSessions.forEach(session => {
-        socket.join(`session_${session._id}`);
+      userSessions.forEach((session: { _id: mongoose.Types.ObjectId }) => {
+        client.join(`session_${session._id}`);
       });
 
       // Join counselors/admins to crisis alert room
-      if (['counselor', 'admin'].includes(socket.user.role)) {
-        socket.join('crisis_responders');
+      if (['counselor', 'admin'].includes(client.user.role)) {
+        client.join('crisis_responders');
       }
     } catch (error) {
       console.error('Error joining session rooms:', error);
     }
 
     // Add rate limiting for socket operations
-    socket.lastSessionAction = 0;
-    socket.sessionActionCooldown = 500; // 500ms cooldown between session actions
-    socket.lastCrisisAlertAt = 0;
-    socket.messageTimestamps = [];
+    client.lastSessionAction = 0;
+    client.sessionActionCooldown = 500; // 500ms cooldown between session actions
+    client.lastCrisisAlertAt = 0;
+    client.messageTimestamps = [];
 
     // Handle user joining a session
-    socket.on('join-session', async (data = {}) => {
+    client.on('join-session', async (data = {}) => {
       try {
         const now = Date.now();
-        if (now - socket.lastSessionAction < socket.sessionActionCooldown) {
+        if (now - client.lastSessionAction < client.sessionActionCooldown) {
           return;
         }
-        socket.lastSessionAction = now;
+        client.lastSessionAction = now;
 
         const { sessionId } = data;
 
         if (!sessionId || !mongoose.Types.ObjectId.isValid(sessionId)) {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'join-session',
             message: 'Valid session ID is required'
           });
@@ -94,13 +95,13 @@ function attachRealtimeGateway(server) {
         }
 
         // Prevent joining the same session multiple times
-        if (socket.currentSession === sessionId) {
+        if (client.currentSession === sessionId) {
           return;
         }
 
         // Check MongoDB connection before operations
         if (mongoose.connection.readyState !== 1) {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'join-session',
             message: 'Database temporarily unavailable. Please try again.'
           });
@@ -112,7 +113,7 @@ function attachRealtimeGateway(server) {
           .populate('helperId', 'username profile role preferences');
 
         if (!session) {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'join-session',
             message: 'Session not found'
           });
@@ -120,12 +121,12 @@ function attachRealtimeGateway(server) {
         }
 
         // Only session participants (patientId / assigned helperId) or admins can join
-        const isPatient = session.patientId._id.toString() === socket.userId;
-        const isHelper = session.helperId && session.helperId._id.toString() === socket.userId;
-        const isAdmin = socket.user.role === 'admin';
+        const isPatient = session.patientId._id.toString() === client.userId;
+        const isHelper = session.helperId && session.helperId._id.toString() === client.userId;
+        const isAdmin = client.user.role === 'admin';
 
         if (!isPatient && !isHelper && !isAdmin) {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'join-session',
             message: 'Not authorized to join this session'
           });
@@ -133,30 +134,30 @@ function attachRealtimeGateway(server) {
         }
 
         // Join the session room
-        socket.join(`session_${sessionId}`);
+        client.join(`session_${sessionId}`);
 
         // Leave previous session if any
-        if (socket.currentSession && socket.currentSession !== sessionId) {
-          socket.leave(`session_${socket.currentSession}`);
-          socket.to(`session_${socket.currentSession}`).emit('user-left-session', {
-            user: sanitizeSocketUser(socket.user),
-            sessionId: socket.currentSession,
+        if (client.currentSession && client.currentSession !== sessionId) {
+          client.leave(`session_${client.currentSession}`);
+          client.to(`session_${client.currentSession}`).emit('user-left-session', {
+            user: sanitizeSocketUser(client.user),
+            sessionId: client.currentSession,
             reason: 'switched_session',
             timestamp: new Date()
           });
         }
 
-        socket.currentSession = sessionId;
+        client.currentSession = sessionId;
 
         // Notify others in the session
-        socket.to(`session_${sessionId}`).emit('user-joined-session', {
-          user: sanitizeSocketUser(socket.user),
+        client.to(`session_${sessionId}`).emit('user-joined-session', {
+          user: sanitizeSocketUser(client.user),
           sessionId,
           timestamp: new Date()
         });
 
         // Confirm join to the user
-        socket.emit('session-joined', {
+        client.emit('session-joined', {
           sessionId,
           session: {
             _id: session._id,
@@ -172,21 +173,21 @@ function attachRealtimeGateway(server) {
 
       } catch (error) {
         console.error('Error joining session:', error);
-        socket.emit('error', {
+        client.emit('error', {
           event: 'join-session',
           message: 'Failed to join session',
-          ...(isDevEnv() && { details: error.message })
+          ...(isDevEnv() && { details: error instanceof Error ? error.message : String(error) })
         });
       }
     });
 
     // Handle sending messages
-    socket.on('send-message', async (data = {}) => {
+    client.on('send-message', async (data = {}) => {
       try {
         const { sessionId, message, messageType = 'text', replyTo } = data;
 
         if (!sessionId || !mongoose.Types.ObjectId.isValid(sessionId) || typeof message !== 'string' || message.trim().length === 0 || message.trim().length > 2000) {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'send-message',
             message: 'Valid session ID and non-empty message (max 2000 chars) are required'
           });
@@ -195,19 +196,19 @@ function attachRealtimeGateway(server) {
 
         // Per-socket message rate limiting (max 20 messages per 10 seconds)
         const now = Date.now();
-        socket.messageTimestamps = socket.messageTimestamps.filter(ts => now - ts < 10000);
-        if (socket.messageTimestamps.length >= 20) {
-          socket.emit('error', {
+        client.messageTimestamps = client.messageTimestamps.filter(ts => now - ts < 10000);
+        if (client.messageTimestamps.length >= 20) {
+          client.emit('error', {
             event: 'send-message',
             message: 'Message rate limit exceeded. Please slow down.'
           });
           return;
         }
-        socket.messageTimestamps.push(now);
+        client.messageTimestamps.push(now);
 
         // Check MongoDB connection before operations
         if (mongoose.connection.readyState !== 1) {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'send-message',
             message: 'Database temporarily unavailable. Please try again.'
           });
@@ -217,7 +218,7 @@ function attachRealtimeGateway(server) {
         // Validate session and permissions
         const session = await Session.findById(sessionId);
         if (!session) {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'send-message',
             message: 'Session not found'
           });
@@ -225,18 +226,18 @@ function attachRealtimeGateway(server) {
         }
 
         if (session.status === 'closed') {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'send-message',
             message: 'Cannot send message to a closed session'
           });
           return;
         }
 
-        const isPatient = session.patientId.toString() === socket.userId;
-        const isHelper = session.helperId && session.helperId.toString() === socket.userId;
+        const isPatient = session.patientId.toString() === client.userId;
+        const isHelper = session.helperId && session.helperId.toString() === client.userId;
 
         if (!isPatient && !isHelper) {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'send-message',
             message: 'Not authorized to send message to this session'
           });
@@ -247,7 +248,7 @@ function attachRealtimeGateway(server) {
         let validReplyTo = undefined;
         if (replyTo) {
           if (!mongoose.Types.ObjectId.isValid(replyTo)) {
-            socket.emit('error', {
+            client.emit('error', {
               event: 'send-message',
               message: 'Invalid replyTo message ID'
             });
@@ -259,7 +260,7 @@ function attachRealtimeGateway(server) {
             'metadata.isDeleted': false
           });
           if (!replyMsgExists) {
-            socket.emit('error', {
+            client.emit('error', {
               event: 'send-message',
               message: 'Referenced reply message not found in this session'
             });
@@ -275,9 +276,9 @@ function attachRealtimeGateway(server) {
         const messageTimestamp = new Date();
         const newMessage = new Message({
           sessionId: sessionId,
-          senderId: socket.userId,
+          senderId: client.userId,
           message: message.trim(),
-          senderRole: socket.user.role,
+          senderRole: client.user.role,
           messageType: safeMessageType,
           replyTo: validReplyTo,
           createdAt: messageTimestamp
@@ -340,11 +341,11 @@ function attachRealtimeGateway(server) {
         if (session.helperType === 'chatbot' && isPatient) {
           setTimeout(async () => {
             try {
-              const aiResponseData = await aiChatbot.generateAIResponse(newMessage, session, socket.user);
+              const aiResponseData = await aiChatbot.generateAIResponse(newMessage, session, client.user);
 
               const aiMessage = new Message({
                 sessionId: sessionId,
-                senderId: socket.userId,
+                senderId: client.userId,
                 message: aiResponseData.content.text,
                 senderRole: 'chatbot',
                 messageType: 'text',
@@ -375,21 +376,21 @@ function attachRealtimeGateway(server) {
 
       } catch (error) {
         console.error('Error sending message:', error);
-        socket.emit('error', {
+        client.emit('error', {
           event: 'send-message',
           message: 'Failed to send message',
-          ...(isDevEnv() && { details: error.message })
+          ...(isDevEnv() && { details: error instanceof Error ? error.message : String(error) })
         });
       }
     });
 
     // Handle session escalation
-    socket.on('escalate-session', async (data = {}) => {
+    client.on('escalate-session', async (data = {}) => {
       try {
         const { sessionId, newSeverity, reason, targetHelperType } = data;
 
-        if (!sessionId || !mongoose.Types.ObjectId.isValid(sessionId) || !newSeverity || !SEVERITY_ORDER[newSeverity]) {
-          socket.emit('error', {
+        if (!sessionId || !mongoose.Types.ObjectId.isValid(sessionId) || typeof newSeverity !== 'string' || !Object.hasOwn(SEVERITY_ORDER, newSeverity)) {
+          client.emit('error', {
             event: 'escalate-session',
             message: 'Valid session ID and severity (mild, moderate, severe, critical) are required'
           });
@@ -397,7 +398,7 @@ function attachRealtimeGateway(server) {
         }
 
         if (targetHelperType && !['peer', 'counselor', 'chatbot'].includes(targetHelperType)) {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'escalate-session',
             message: 'Invalid targetHelperType'
           });
@@ -406,7 +407,7 @@ function attachRealtimeGateway(server) {
 
         const session = await Session.findById(sessionId);
         if (!session) {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'escalate-session',
             message: 'Session not found'
           });
@@ -414,7 +415,7 @@ function attachRealtimeGateway(server) {
         }
 
         if (session.status === 'closed') {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'escalate-session',
             message: 'Cannot escalate a closed session'
           });
@@ -422,12 +423,12 @@ function attachRealtimeGateway(server) {
         }
 
         // Check permissions (participants or admin only)
-        const isPatient = session.patientId.toString() === socket.userId;
-        const isHelper = session.helperId && session.helperId.toString() === socket.userId;
-        const isAdmin = socket.user.role === 'admin';
+        const isPatient = session.patientId.toString() === client.userId;
+        const isHelper = session.helperId && session.helperId.toString() === client.userId;
+        const isAdmin = client.user.role === 'admin';
 
         if (!isPatient && !isHelper && !isAdmin) {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'escalate-session',
             message: 'Not authorized to escalate this session'
           });
@@ -436,7 +437,7 @@ function attachRealtimeGateway(server) {
 
         // Enforce monotonic severity increase for non-admins
         if (!isAdmin && SEVERITY_ORDER[newSeverity] < (SEVERITY_ORDER[session.severity] || 0)) {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'escalate-session',
             message: 'Cannot downgrade session severity'
           });
@@ -449,7 +450,7 @@ function attachRealtimeGateway(server) {
         // Check if escalating from peer to counselor
         if (targetHelperType === 'counselor' && session.helperType === 'peer') {
           if (session.status === 'escalated') {
-            socket.emit('error', {
+            client.emit('error', {
               event: 'escalate-session',
               message: 'Session has already been escalated'
             });
@@ -498,7 +499,7 @@ function attachRealtimeGateway(server) {
 
           if (previousHelperId) {
             const currentHelperSocket = [...io.sockets.sockets.values()]
-              .find(s => s.userId === previousHelperId.toString());
+              .find(s => 'userId' in s && s.userId === previousHelperId.toString());
             if (currentHelperSocket) {
               currentHelperSocket.leave(`session_${sessionId}`);
             }
@@ -515,7 +516,7 @@ function attachRealtimeGateway(server) {
             escalation: {
               newSeverity,
               reason: safeReason,
-              escalatedBy: sanitizeSocketUser(socket.user),
+              escalatedBy: sanitizeSocketUser(client.user),
               targetHelperType,
               timestamp: new Date()
             },
@@ -527,7 +528,7 @@ function attachRealtimeGateway(server) {
             escalation: {
               newSeverity,
               reason: safeReason,
-              escalatedBy: sanitizeSocketUser(socket.user),
+              escalatedBy: sanitizeSocketUser(client.user),
               targetHelperType,
               timestamp: new Date()
             },
@@ -552,20 +553,20 @@ function attachRealtimeGateway(server) {
 
       } catch (error) {
         console.error('Error escalating session:', error);
-        socket.emit('error', {
+        client.emit('error', {
           event: 'escalate-session',
           message: 'Failed to escalate session',
-          ...(isDevEnv() && { details: error.message })
+          ...(isDevEnv() && { details: error instanceof Error ? error.message : String(error) })
         });
       }
     });
 
     // Handle crisis alert broadcasting
-    socket.on('crisis-alert', async (data = {}) => {
+    client.on('crisis-alert', async (data = {}) => {
       try {
         const now = Date.now();
-        if (now - socket.lastCrisisAlertAt < 10000) {
-          socket.emit('error', {
+        if (now - client.lastCrisisAlertAt < 10000) {
+          client.emit('error', {
             event: 'crisis-alert',
             message: 'Please wait before sending another crisis alert'
           });
@@ -575,7 +576,7 @@ function attachRealtimeGateway(server) {
         const { severity = 'critical', description, location, sessionId } = data;
 
         if (typeof description !== 'string' || description.trim().length === 0 || description.trim().length > 2000) {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'crisis-alert',
             message: 'Valid crisis description (1-2000 chars) is required'
           });
@@ -583,7 +584,7 @@ function attachRealtimeGateway(server) {
         }
 
         if (!['low', 'medium', 'high', 'critical'].includes(severity)) {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'crisis-alert',
             message: 'Invalid severity level'
           });
@@ -593,7 +594,7 @@ function attachRealtimeGateway(server) {
         let verifiedSessionId = null;
         if (sessionId) {
           if (!mongoose.Types.ObjectId.isValid(sessionId)) {
-            socket.emit('error', {
+            client.emit('error', {
               event: 'crisis-alert',
               message: 'Invalid session ID'
             });
@@ -601,16 +602,16 @@ function attachRealtimeGateway(server) {
           }
           const session = await Session.findById(sessionId);
           if (!session) {
-            socket.emit('error', {
+            client.emit('error', {
               event: 'crisis-alert',
               message: 'Session not found'
             });
             return;
           }
-          const isParticipant = session.patientId.toString() === socket.userId ||
-            (session.helperId && session.helperId.toString() === socket.userId);
-          if (!isParticipant && socket.user.role !== 'admin') {
-            socket.emit('error', {
+          const isParticipant = session.patientId.toString() === client.userId ||
+            (session.helperId && session.helperId.toString() === client.userId);
+          if (!isParticipant && client.user.role !== 'admin') {
+            client.emit('error', {
               event: 'crisis-alert',
               message: 'Not authorized to reference this session in a crisis alert'
             });
@@ -619,10 +620,10 @@ function attachRealtimeGateway(server) {
           verifiedSessionId = session._id;
         }
 
-        socket.lastCrisisAlertAt = now;
+        client.lastCrisisAlertAt = now;
 
         const alert = new CrisisAlert({
-          user: socket.userId,
+          user: client.userId,
           session: verifiedSessionId,
           type: 'user-report',
           severity: severity,
@@ -652,7 +653,7 @@ function attachRealtimeGateway(server) {
           timestamp: new Date()
         });
 
-        socket.emit('crisis-alert-sent', {
+        client.emit('crisis-alert-sent', {
           alertId: alert._id,
           message: 'Crisis alert sent to all available responders',
           emergencyContacts: {
@@ -665,21 +666,21 @@ function attachRealtimeGateway(server) {
 
       } catch (error) {
         console.error('Error broadcasting crisis alert:', error);
-        socket.emit('error', {
+        client.emit('error', {
           event: 'crisis-alert',
           message: 'Failed to send crisis alert',
-          ...(isDevEnv() && { details: error.message })
+          ...(isDevEnv() && { details: error instanceof Error ? error.message : String(error) })
         });
       }
     });
 
     // Handle typing indicators
-    socket.on('typing-indicator', async (data = {}) => {
+    client.on('typing-indicator', async (data = {}) => {
       try {
         const { sessionId, isTyping } = data;
 
         if (!sessionId || !mongoose.Types.ObjectId.isValid(sessionId)) {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'typing-indicator',
             message: 'Valid session ID is required'
           });
@@ -687,17 +688,17 @@ function attachRealtimeGateway(server) {
         }
 
         // Only broadcast if the user is actually joined to the session room
-        if (!socket.rooms.has(`session_${sessionId}`)) {
-          socket.emit('error', {
+        if (!client.rooms.has(`session_${sessionId}`)) {
+          client.emit('error', {
             event: 'typing-indicator',
             message: 'Not authorized to emit typing indicator for this session'
           });
           return;
         }
 
-        socket.to(`session_${sessionId}`).emit('user-typing', {
+        client.to(`session_${sessionId}`).emit('user-typing', {
           sessionId,
-          user: sanitizeSocketUser(socket.user),
+          user: sanitizeSocketUser(client.user),
           isTyping: !!isTyping,
           timestamp: new Date()
         });
@@ -707,12 +708,12 @@ function attachRealtimeGateway(server) {
     });
 
     // Handle session status updates
-    socket.on('session-status', async (data = {}) => {
+    client.on('session-status', async (data = {}) => {
       try {
         const { sessionId, status, additionalData = {} } = data;
 
         if (!sessionId || !mongoose.Types.ObjectId.isValid(sessionId) || !['waiting', 'active', 'escalated', 'closed'].includes(status)) {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'session-status',
             message: 'Valid session ID and status are required'
           });
@@ -721,7 +722,7 @@ function attachRealtimeGateway(server) {
 
         const session = await Session.findById(sessionId);
         if (!session) {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'session-status',
             message: 'Session not found'
           });
@@ -729,12 +730,12 @@ function attachRealtimeGateway(server) {
         }
 
         // Only participants (patientId / assigned helperId) or admins may update status
-        const isPatient = session.patientId.toString() === socket.userId;
-        const isHelper = session.helperId && session.helperId.toString() === socket.userId;
-        const isAdmin = socket.user.role === 'admin';
+        const isPatient = session.patientId.toString() === client.userId;
+        const isHelper = session.helperId && session.helperId.toString() === client.userId;
+        const isAdmin = client.user.role === 'admin';
 
         if (!isPatient && !isHelper && !isAdmin) {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'session-status',
             message: 'Not authorized to update session status'
           });
@@ -743,7 +744,7 @@ function attachRealtimeGateway(server) {
 
         // Enforce state-machine rules: closed sessions cannot be reopened
         if (session.status === 'closed') {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'session-status',
             message: 'Cannot change status of a closed session'
           });
@@ -753,14 +754,14 @@ function attachRealtimeGateway(server) {
         // Patients cannot force-close escalated sessions or assign arbitrary non-closed transitions
         if (isPatient && !isHelper && !isAdmin) {
           if (session.status === 'escalated' && status === 'closed') {
-            socket.emit('error', {
+            client.emit('error', {
               event: 'session-status',
               message: 'Escalated crisis sessions require counselor or admin closure'
             });
             return;
           }
           if (status !== 'closed') {
-            socket.emit('error', {
+            client.emit('error', {
               event: 'session-status',
               message: 'Patients may only close active/waiting sessions'
             });
@@ -796,7 +797,7 @@ function attachRealtimeGateway(server) {
           statusChange: {
             from: oldStatus,
             to: status,
-            updatedBy: sanitizeSocketUser(socket.user),
+            updatedBy: sanitizeSocketUser(client.user),
             timestamp: new Date()
           },
           session: {
@@ -809,81 +810,81 @@ function attachRealtimeGateway(server) {
 
       } catch (error) {
         console.error('Error updating session status:', error);
-        socket.emit('error', {
+        client.emit('error', {
           event: 'session-status',
           message: 'Failed to update session status',
-          ...(isDevEnv() && { details: error.message })
+          ...(isDevEnv() && { details: error instanceof Error ? error.message : String(error) })
         });
       }
     });
 
     // Handle leaving a session
-    socket.on('leave-session', async (data = {}) => {
+    client.on('leave-session', async (data = {}) => {
       try {
         const now = Date.now();
-        if (now - socket.lastSessionAction < socket.sessionActionCooldown) {
+        if (now - client.lastSessionAction < client.sessionActionCooldown) {
           return;
         }
-        socket.lastSessionAction = now;
+        client.lastSessionAction = now;
 
         const { sessionId } = data;
 
         if (!sessionId) {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'leave-session',
             message: 'Session ID is required'
           });
           return;
         }
 
-        if (socket.currentSession !== sessionId) {
+        if (client.currentSession !== sessionId) {
           return;
         }
 
-        socket.leave(`session_${sessionId}`);
+        client.leave(`session_${sessionId}`);
 
-        socket.to(`session_${sessionId}`).emit('user-left-session', {
-          user: sanitizeSocketUser(socket.user),
+        client.to(`session_${sessionId}`).emit('user-left-session', {
+          user: sanitizeSocketUser(client.user),
           sessionId,
           timestamp: new Date()
         });
 
-        socket.currentSession = null;
+        client.currentSession = null;
 
       } catch (error) {
         console.error('Error leaving session:', error);
-        socket.emit('error', {
+        client.emit('error', {
           event: 'leave-session',
           message: 'Failed to leave session',
-          ...(isDevEnv() && { details: error.message })
+          ...(isDevEnv() && { details: error instanceof Error ? error.message : String(error) })
         });
       }
     });
 
     // Handle user presence status updates (never modifies User.isActive)
-    socket.on('update-user-status', async (data = {}) => {
+    client.on('update-user-status', async (data = {}) => {
       try {
         const { status } = data;
 
         if (!['online', 'active', 'away', 'busy', 'offline'].includes(status)) {
-          socket.emit('error', {
+          client.emit('error', {
             event: 'update-user-status',
             message: 'Valid status (online, active, away, busy, offline) is required'
           });
           return;
         }
 
-        await User.findByIdAndUpdate(socket.userId, {
+        await User.findByIdAndUpdate(client.userId, {
           isOnline: status !== 'offline',
           lastActive: new Date()
         });
 
         // Scope presence broadcast strictly to the user's joined session rooms (not globally)
-        const sanitized = sanitizeSocketUser(socket.user);
-        for (const room of socket.rooms) {
+        const sanitized = sanitizeSocketUser(client.user);
+        for (const room of client.rooms) {
           if (room.startsWith('session_')) {
-            socket.to(room).emit('user-status-updated', {
-              userId: socket.userId,
+            client.to(room).emit('user-status-updated', {
+              userId: client.userId,
               username: sanitized.username,
               status,
               timestamp: new Date()
@@ -893,38 +894,38 @@ function attachRealtimeGateway(server) {
 
       } catch (error) {
         console.error('Error updating user status:', error);
-        socket.emit('error', {
+        client.emit('error', {
           event: 'update-user-status',
           message: 'Failed to update status',
-          ...(isDevEnv() && { details: error.message })
+          ...(isDevEnv() && { details: error instanceof Error ? error.message : String(error) })
         });
       }
     });
 
     // Handle disconnection
-    socket.on('disconnect', async () => {
+    client.on('disconnect', async () => {
       try {
-        await User.findByIdAndUpdate(socket.userId, {
+        await User.findByIdAndUpdate(client.userId, {
           isOnline: false,
           lastActive: new Date()
         });
 
-        const sanitized = sanitizeSocketUser(socket.user);
+        const sanitized = sanitizeSocketUser(client.user);
 
-        if (socket.currentSession) {
-          socket.to(`session_${socket.currentSession}`).emit('user-left-session', {
+        if (client.currentSession) {
+          client.to(`session_${client.currentSession}`).emit('user-left-session', {
             user: sanitized,
-            sessionId: socket.currentSession,
+            sessionId: client.currentSession,
             reason: 'disconnect',
             timestamp: new Date()
           });
         }
 
         // Notify only session rooms user belonged to rather than broadcasting globally
-        for (const room of socket.rooms) {
+        for (const room of client.rooms) {
           if (room.startsWith('session_')) {
-            socket.to(room).emit('user-status-updated', {
-              userId: socket.userId,
+            client.to(room).emit('user-status-updated', {
+              userId: client.userId,
               username: sanitized.username,
               status: 'offline',
               timestamp: new Date()
@@ -939,5 +940,3 @@ function attachRealtimeGateway(server) {
 
   return io;
 }
-
-module.exports = { attachRealtimeGateway };

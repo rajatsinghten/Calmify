@@ -1,0 +1,16 @@
+{
+  "name": "@calmify/messaging",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "exports": {
+    ".": "./dist/routes.js",
+    "./realtime": "./dist/realtime/gateway.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "mongoose": "^7.5.0",
+    "jsonwebtoken": "^9.0.2",
+    "socket.io": "^4.8.1"
+  }
+}

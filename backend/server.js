@@ -3,7 +3,7 @@ const http = require('http');
 const { port, validateStartupConfig } = require('./config/runtime');
 const { createApp } = require('./http/app');
 const { connectDB, connectWithRetry, disconnectDB, isMongoConnected } = require('./infrastructure/mongo');
-const { attachRealtimeGateway } = require('./modules/messaging/realtime/gateway');
+const { attachRealtimeGateway } = require('@calmify/messaging/realtime');
 const NotificationService = require('./utils/notificationService');
 
 let shuttingDown = false;

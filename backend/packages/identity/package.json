@@ -1,0 +1,13 @@
+{
+  "name": "@calmify/identity",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "exports": {
+    ".": "./dist/routes.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "express-rate-limit": "^6.10.0"
+  }
+}
