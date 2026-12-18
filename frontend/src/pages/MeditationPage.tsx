@@ -1,25 +1,11 @@
-import { useState, useRef } from "react";
-import { Layout } from "@/components/Layout";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Search, Play, Pause, Square, Volume2, VolumeX, RotateCcw, Brain, Heart, Leaf, Sun, Moon, ExternalLink, X } from "lucide-react";
-import { useAuth } from "@/contexts/AuthContext";
-
-interface MeditationResource {
-  id: string;
-  title: string;
-  description: string;
-  duration: string;
-  type: 'audio' | 'video' | 'guided';
-  audioUrl?: string;
-  videoUrl?: string;
-  transcript: string;
-  tags: string[];
-  category: string;
-  difficulty: 'beginner' | 'intermediate' | 'advanced';
-}
+import { useState } from 'react';
+import { ArrowUpRight, Play, Search } from 'lucide-react';
+import { authFieldStyle } from '@/components/AuthDialog';
+import { DuskPage, duskMuted, duskPanel, duskTile } from '@/components/DuskPage';
+import { flowPrimary, flowSecondary } from '@/components/GuidedFlow';
+import { Button } from '@/components/ui/button';
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
 
 interface CardItem {
   title: string;
@@ -32,6 +18,7 @@ interface CardItem {
   image?: string;
   source?: string;
   youtubeId?: string;
+  category?: string;
 }
 
 type TabKey = "Techniques" | "Videos" | "Books" | "Articles" | "Audio";
@@ -53,6 +40,7 @@ const bookImages = [
 const TECHNIQUES = [
   {
     title: "Box Breathing",
+    category: "anxiety",
     desc: "Inhale 4 sec → Hold 4 sec → Exhale 4 sec → Hold 4 sec.",
     linkLabel: "Guide",
     link: "https://www.healthline.com/health/box-breathing",
@@ -60,6 +48,7 @@ const TECHNIQUES = [
   },
   {
     title: "Progressive Muscle Relaxation",
+    category: "relaxation",
     desc: "Tense & release muscle groups from toes to head.",
     linkLabel: "Step-by-step",
     link: "https://www.anxietycanada.com/articles/how-to-do-progressive-muscle-relaxation/",
@@ -67,6 +56,7 @@ const TECHNIQUES = [
   },
   {
     title: "5-4-3-2-1 Grounding",
+    category: "anxiety",
     desc: "Identify 5 things you see, 4 touch, 3 hear, 2 smell, 1 taste.",
     linkLabel: "Instructions",
     link: "https://www.therapistaid.com/worksheets/grounding-techniques.pdf",
@@ -74,6 +64,7 @@ const TECHNIQUES = [
   },
   {
     title: "Loving-Kindness Meditation",
+    category: "relaxation",
     desc: "Cultivate compassion for self & others.",
     linkLabel: "Script",
     link: "https://www.mindful.org/a-loving-kindness-meditation-to-boost-compassion/",
@@ -84,24 +75,28 @@ const TECHNIQUES = [
 const PLAYLISTS = [
   {
     title: "10-Minute Mindfulness Meditation",
+    category: "focus",
     provider: "YouTube – The Mindful Movement",
     url: "https://www.youtube.com/watch?v=ZToicYcHIOU",
     youtubeId: "ZToicYcHIOU",
   },
   {
     title: "5-Minute Meditation You Can Do Anywhere",
+    category: "focus",
     provider: "YouTube – Goodful",
     url: "https://www.youtube.com/watch?v=inpok4MKVLM",
     youtubeId: "inpok4MKVLM",
   },
   {
     title: "Body Scan Meditation for Beginners",
+    category: "relaxation",
     provider: "YouTube – Jon Kabat-Zinn",
     url: "https://www.youtube.com/watch?v=OS_iqfGjL78",
     youtubeId: "OS_iqfGjL78",
   },
   {
     title: "Guided Loving-Kindness Meditation",
+    category: "relaxation",
     provider: "YouTube – Great Meditation",
     url: "https://www.youtube.com/watch?v=sz7cpV7ERsM",
     youtubeId: "sz7cpV7ERsM",
@@ -158,551 +153,138 @@ const ARTICLES = [
 
 const AUDIOS = [
   {
-    title: "Calm Piano Music for Stress Relief",
-    desc: "Gentle piano music to help reduce stress and anxiety.",
+    title: "SoundHelix Track 1",
+    category: "relaxation",
+    desc: "Instrumental listening track.",
     url: "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3",
     image: "https://images.unsplash.com/photo-1502082553048-f009c37129b9?auto=format&fit=crop&w=400&q=80",
   },
   {
-    title: "Soothing Nature Sounds",
-    desc: "Relaxing sounds of nature for meditation and sleep.",
+    title: "SoundHelix Track 2",
+    category: "relaxation",
+    desc: "Instrumental listening track.",
     url: "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-2.mp3",
     image: "https://images.unsplash.com/photo-1441974231531-c6227db76b6e?auto=format&fit=crop&w=400&q=80", // Forest/nature scene
   },
   {
-    title: "Deep Meditation Ambient",
-    desc: "Ambient music for deep meditation and relaxation.",
+    title: "SoundHelix Track 3",
+    category: "relaxation",
+    desc: "Instrumental listening track.",
     url: "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-3.mp3",
     image: "https://images.unsplash.com/photo-1465101046530-73398c7f28ca?auto=format&fit=crop&w=400&q=80",
   },
 ];
 
-// Static meditation resources - only from original user-provided data with external links
-const meditationResources: MeditationResource[] = [
-  
-];
+const library: Record<TabKey, readonly CardItem[]> = {
+  Techniques: TECHNIQUES,
+  Videos: PLAYLISTS,
+  Books: BOOKS,
+  Articles: ARTICLES,
+  Audio: AUDIOS
+};
 
 export default function MeditationPage() {
-  const { user } = useAuth();
-  const [searchQuery, setSearchQuery] = useState("");
-  const [selectedCategory, setSelectedCategory] = useState<string>("all");
-  const [currentResource, setCurrentResource] = useState<MeditationResource | null>(null);
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
-  const [volume, setVolume] = useState(1);
-  const [isMuted, setIsMuted] = useState(false);
-  const [activeTab, setActiveTab] = useState<TabKey>("Techniques");
-  const [selectedVideoResource, setSelectedVideoResource] = useState<CardItem | null>(null);
-  const [showMeditationPlayer, setShowMeditationPlayer] = useState(false);
-  const audioRef = useRef<HTMLAudioElement>(null);
-  const intervalRef = useRef<NodeJS.Timeout | null>(null);
+  const [activeTab, setActiveTab] = useState<TabKey>('Techniques');
+  const [search, setSearch] = useState('');
+  const [category, setCategory] = useState('all');
+  const [playing, setPlaying] = useState<CardItem | null>(null);
 
-  const categories = ["all", "relaxation", "sleep", "energy", "anxiety", "focus"];
-  
-  // Simulate audio playback with timer
-  const simulateAudioPlayback = (resource: MeditationResource) => {
-    const totalSeconds = parseInt(resource.duration.replace(":", "")) || 300; // Default 5 minutes
-    setDuration(totalSeconds);
-    
-    if (intervalRef.current) {
-      clearInterval(intervalRef.current);
-    }
-    
-    intervalRef.current = setInterval(() => {
-      setCurrentTime(prev => {
-        if (prev >= totalSeconds) {
-          setIsPlaying(false);
-          if (intervalRef.current) clearInterval(intervalRef.current);
-          return 0;
-        }
-        return prev + 1;
-      });
-    }, 1000);
-  };
-
-  const filteredResources = meditationResources.filter(item => {
-    const matchesSearch = item.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                         item.description.toLowerCase().includes(searchQuery.toLowerCase());
-    const matchesCategory = selectedCategory === "all" || item.category === selectedCategory;
-    return matchesSearch && matchesCategory;
-  });
-
-  const handlePlayResource = (resource: MeditationResource) => {
-    setCurrentResource(resource);
-    setCurrentTime(0);
-    simulateAudioPlayback(resource);
-    setIsPlaying(true);
-  };
-
-  const handlePlayPause = () => {
-    if (isPlaying) {
-      if (intervalRef.current) clearInterval(intervalRef.current);
-    } else if (currentResource) {
-      simulateAudioPlayback(currentResource);
-    }
-    setIsPlaying(!isPlaying);
-  };
-
-  const handleStop = () => {
-    setIsPlaying(false);
-    setCurrentTime(0);
-    if (intervalRef.current) clearInterval(intervalRef.current);
-  };
-
-  const handleRestart = () => {
-    setCurrentTime(0);
-    if (currentResource) {
-      simulateAudioPlayback(currentResource);
-      setIsPlaying(true);
-    }
-  };
-
-  const formatTime = (seconds: number) => {
-    const mins = Math.floor(seconds / 60);
-    const secs = seconds % 60;
-    return `${mins}:${secs.toString().padStart(2, '0')}`;
-  };
-
-  const getCategoryIcon = (category: string) => {
-    switch (category) {
-      case 'relaxation': return <Leaf className="h-4 w-4" />;
-      case 'sleep': return <Moon className="h-4 w-4" />;
-      case 'energy': return <Sun className="h-4 w-4" />;
-      case 'anxiety': return <Heart className="h-4 w-4" />;
-      case 'focus': return <Brain className="h-4 w-4" />;
-      default: return <Brain className="h-4 w-4" />;
-    }
-  };
-
-  const openVideo = (video: CardItem) => {
-    // Convert video to meditation resource format for the player
-    const videoResource: MeditationResource = {
-      id: `video-${video.youtubeId}`,
-      title: video.title || "",
-      description: video.provider || "",
-      duration: "0:00", // YouTube videos don't have predetermined duration
-      type: 'video',
-      videoUrl: `https://www.youtube.com/embed/${video.youtubeId}`,
-      transcript: `YouTube video: ${video.title} by ${video.provider}`,
-      tags: ["video", "youtube", "meditation"],
-      category: "video",
-      difficulty: "beginner"
-    };
-    setCurrentResource(videoResource);
-    setSelectedVideoResource(video);
-    setCurrentTime(0);
-    setDuration(0);
-    setIsPlaying(false);
-    setShowMeditationPlayer(true);
-  };
-
-  const openAudio = (audio: CardItem) => {
-    // Convert audio to meditation resource format for the player
-    const audioResource: MeditationResource = {
-      id: `audio-${audio.title.replace(/\s+/g, '-').toLowerCase()}`,
-      title: audio.title || "",
-      description: audio.desc || "",
-      duration: "0:00",
-      type: 'audio',
-      audioUrl: audio.url,
-      transcript: `Audio track: ${audio.title}. ${audio.desc}`,
-      tags: ["audio", "relaxation", "meditation"],
-      category: "relaxation",
-      difficulty: "beginner"
-    };
-    setCurrentResource(audioResource);
-    setSelectedVideoResource(audio);
-    setCurrentTime(0);
-    setDuration(0);
-    setIsPlaying(false);
-    setShowMeditationPlayer(true);
-  };
-
-  const closeMeditationPlayer = () => {
-    setShowMeditationPlayer(false);
-    setCurrentResource(null);
-    setSelectedVideoResource(null);
-    setIsPlaying(false);
-    setCurrentTime(0);
-    setDuration(0);
-    if (intervalRef.current) {
-      clearInterval(intervalRef.current);
-    }
-  };
-
-  const renderTechniqueCard = (item: CardItem, index: number) => (
-    <Card key={index} className="group overflow-hidden hover:shadow-lg transition-all duration-300 hover:scale-105">
-      <div className="relative">
-        <img 
-          src={item.image} 
-          alt={item.title}
-          className="w-full h-48 object-cover"
-        />
-        <div className="absolute inset-0 bg-gradient-to-t from-black/60 to-transparent" />
-        <div className="absolute bottom-4 left-4 right-4 text-white">
-          <h3 className="font-semibold text-lg mb-2">{item.title}</h3>
-          <p className="text-sm opacity-90 mb-3">{item.desc}</p>
-          <Button
-            size="sm"
-            className="bg-white/20 hover:bg-white/30 backdrop-blur-sm border border-white/30"
-            asChild
-          >
-            <a href={item.link} target="_blank" rel="noopener noreferrer">
-              <ExternalLink className="h-4 w-4 mr-2" />
-              {item.linkLabel}
-            </a>
-          </Button>
-        </div>
-      </div>
-    </Card>
-  );
-
-  const renderVideoCard = (item: CardItem, index: number) => (
-    <Card key={index} className="group overflow-hidden hover:shadow-lg transition-all duration-300 hover:scale-105 cursor-pointer"
-          onClick={() => openVideo(item)}>
-      <div className="relative">
-        <img 
-          src={`https://img.youtube.com/vi/${item.youtubeId}/hqdefault.jpg`}
-          alt={item.title}
-          className="w-full h-48 object-cover"
-        />
-        <div className="absolute inset-0 bg-gradient-to-t from-black/60 to-transparent" />
-        <div className="absolute inset-0 flex items-center justify-center">
-          <div className="bg-red-600 rounded-full p-4 group-hover:bg-red-700 transition-colors">
-            <Play className="h-6 w-6 text-white fill-white" />
-          </div>
-        </div>
-        <div className="absolute bottom-4 left-4 right-4 text-white">
-          <h3 className="font-semibold text-lg mb-1">{item.title}</h3>
-          <p className="text-sm opacity-90">{item.provider}</p>
-        </div>
-      </div>
-    </Card>
-  );
-
-  const renderBookCard = (item: CardItem, index: number) => (
-    <Card key={index} className="group overflow-hidden hover:shadow-lg transition-all duration-300 hover:scale-105">
-      <div className="relative">
-        <img 
-          src={item.image} 
-          alt={item.title}
-          className="w-full h-48 object-cover"
-        />
-        <div className="absolute inset-0 bg-gradient-to-t from-black/60 to-transparent" />
-        <div className="absolute bottom-4 left-4 right-4 text-white">
-          <h3 className="font-semibold text-lg mb-1">{item.title}</h3>
-          <p className="text-sm opacity-90 mb-3">by {item.author}</p>
-          <Button
-            size="sm"
-            className="bg-white/20 hover:bg-white/30 backdrop-blur-sm border border-white/30"
-            asChild
-          >
-            <a href={item.url} target="_blank" rel="noopener noreferrer">
-              <ExternalLink className="h-4 w-4 mr-2" />
-              View on Goodreads
-            </a>
-          </Button>
-        </div>
-      </div>
-    </Card>
-  );
-
-  const renderArticleCard = (item: CardItem, index: number) => (
-    <Card key={index} className="group overflow-hidden hover:shadow-lg transition-all duration-300 hover:scale-105">
-      <div className="relative">
-        <img 
-          src={item.image} 
-          alt={item.title}
-          className="w-full h-48 object-cover"
-        />
-        <div className="absolute inset-0 bg-gradient-to-t from-black/60 to-transparent" />
-        <div className="absolute bottom-4 left-4 right-4 text-white">
-          <h3 className="font-semibold text-lg mb-1">{item.title}</h3>
-          <p className="text-sm opacity-90 mb-3">{item.source}</p>
-          <Button
-            size="sm"
-            className="bg-white/20 hover:bg-white/30 backdrop-blur-sm border border-white/30"
-            asChild
-          >
-            <a href={item.url} target="_blank" rel="noopener noreferrer">
-              <ExternalLink className="h-4 w-4 mr-2" />
-              Read Article
-            </a>
-          </Button>
-        </div>
-      </div>
-    </Card>
-  );
-
-  const renderAudioCard = (item: CardItem, index: number) => (
-    <Card key={index} className="group overflow-hidden hover:shadow-lg transition-all duration-300 hover:scale-105 cursor-pointer"
-          onClick={() => openAudio(item)}>
-      <div className="relative">
-        <img 
-          src={item.image} 
-          alt={item.title}
-          className="w-full h-48 object-cover"
-        />
-        <div className="absolute inset-0 bg-gradient-to-t from-black/60 to-transparent" />
-        <div className="absolute inset-0 flex items-center justify-center">
-          <div className="bg-green-600 rounded-full p-4 group-hover:bg-green-700 transition-colors">
-            <Play className="h-6 w-6 text-white fill-white" />
-          </div>
-        </div>
-        <div className="absolute bottom-4 left-4 right-4 text-white">
-          <h3 className="font-semibold text-lg mb-2">{item.title}</h3>
-          <p className="text-sm opacity-90">{item.desc}</p>
-        </div>
-      </div>
-    </Card>
-  );
-
-  const getResourceData = () => {
-    switch (activeTab) {
-      case "Techniques": return TECHNIQUES;
-      case "Videos": return PLAYLISTS;
-      case "Books": return BOOKS;
-      case "Articles": return ARTICLES;
-      case "Audio": return AUDIOS;
-      default: return TECHNIQUES;
-    }
-  };
-
-  const renderResourceCard = (item: CardItem, index: number) => {
-    switch (activeTab) {
-      case "Techniques": return renderTechniqueCard(item, index);
-      case "Videos": return renderVideoCard(item, index);
-      case "Books": return renderBookCard(item, index);
-      case "Articles": return renderArticleCard(item, index);
-      case "Audio": return renderAudioCard(item, index);
-      default: return renderTechniqueCard(item, index);
-    }
-  };
+  const resources = library[activeTab];
+  const categories = [...new Set(resources.flatMap(({ category: itemCategory }) => itemCategory ? [itemCategory] : []))];
+  const visible = resources.filter((item) => (
+    (category === 'all' || item.category === category) &&
+    [item.title, item.author, item.source, item.provider, item.desc].some((text) => text?.toLowerCase().includes(search.trim().toLowerCase()))
+  ));
 
   return (
-    <Layout>
-      <div className="min-h-screen bg-background">
-        {/* Header */}
-        <div className="bg-card/40 border-b border-border/60 px-6 py-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <h1 className="text-2xl font-semibold flex items-center gap-2">
-                <Brain className="h-6 w-6 text-primary" />
-                Meditation & Mindfulness
-              </h1>
-              <p className="text-muted-foreground mt-1">Guided meditation sessions for relaxation and mindfulness</p>
-            </div>
-          </div>
-
-          {/* Search and Filters */}
-          <div className="flex gap-4 mt-4">
-            <div className="flex-1 relative">
-              <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-              <Input
-                placeholder="Search meditation sessions..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="pl-10"
-              />
-            </div>
-            <select 
-              value={selectedCategory}
-              onChange={(e) => setSelectedCategory(e.target.value)}
-              className="px-3 py-2 border border-border rounded-md focus:outline-none focus:ring-2 focus:ring-primary bg-background"
-              title="Select category"
-            >
-              <option value="all">All Categories</option>
-              <option value="relaxation">Relaxation</option>
-              <option value="sleep">Sleep</option>
-              <option value="energy">Energy</option>
-              <option value="anxiety">Anxiety Relief</option>
-              <option value="focus">Focus & Concentration</option>
-            </select>
-          </div>
-
-          {/* Resource Tabs */}
-          <div className="flex gap-2 mt-6 overflow-x-auto">
-            {(["Techniques", "Videos", "Books", "Articles", "Audio"] as TabKey[]).map((tab) => (
-              <Button
-                key={tab}
-                variant={activeTab === tab ? "default" : "outline"}
-                onClick={() => setActiveTab(tab)}
-                className="whitespace-nowrap"
-              >
-                {tab}
-              </Button>
-            ))}
-          </div>
+    <DuskPage title="Meditation" description="Find a practice, listen to a track, or explore a mindfulness resource.">
+      <div className={`${duskPanel} space-y-4 p-4 sm:p-5`}>
+        <div className="flex flex-wrap gap-2" role="group" aria-label="Resource type">
+          {(Object.keys(library) as TabKey[]).map((tab) => (
+            <Button key={tab} type="button" aria-pressed={activeTab === tab} variant={activeTab === tab ? 'default' : 'outline'}
+              className={activeTab === tab ? flowPrimary : flowSecondary}
+              onClick={() => { setActiveTab(tab); setCategory('all'); }}>
+              {tab}
+            </Button>
+          ))}
         </div>
-
-        <div className={`grid gap-6 p-6 ${showMeditationPlayer ? 'grid-cols-1 lg:grid-cols-3' : 'grid-cols-1'}`}>
-          {/* Meditation Resources */}
-          <div className={showMeditationPlayer ? "lg:col-span-2" : "col-span-1"}>
-            <h2 className="text-xl font-semibold mb-4">Available Sessions - {activeTab}</h2>
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {/* Always show the selected resource type based on active tab */}
-              {getResourceData().map((item, index) => renderResourceCard(item, index))}
-            </div>
-
-            {/* Show no results message if no data available */}
-            {getResourceData().length === 0 && (
-              <div className="text-center py-12">
-                <Brain className="h-12 w-12 mx-auto text-muted-foreground mb-4" />
-                <p className="text-muted-foreground mb-4">No content available for this section.</p>
-              </div>
-            )}
+        <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-3 top-3.5 h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />
+            <Input type="search" aria-label="Search meditation resources" placeholder="Search resources"
+              className={`${authFieldStyle} pl-9`} value={search} onChange={(event) => setSearch(event.target.value)} />
           </div>
-
-          {/* Audio Player - Only show when content is selected */}
-          {showMeditationPlayer && (
-            <div className="lg:col-span-1">
-              <Card className="sticky top-6">
-                <CardHeader>
-                  <div className="flex items-center justify-between">
-                    <CardTitle className="text-lg flex items-center gap-2">
-                      <Heart className="h-5 w-5 text-primary" />
-                      Meditation Player
-                    </CardTitle>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={closeMeditationPlayer}
-                      className="h-8 w-8 p-0"
-                    >
-                      <X className="h-4 w-4" />
-                    </Button>
-                  </div>
-                </CardHeader>
-                <CardContent className="space-y-4">
-                  {currentResource ? (
-                    <>
-                      {/* Audio/Video Thumbnail */}
-                      {selectedVideoResource && selectedVideoResource.image && (
-                        <div className="text-center">
-                          <img 
-                            src={selectedVideoResource.image} 
-                            alt={currentResource.title}
-                            className="w-full h-32 object-cover rounded-md mb-2"
-                          />
-                        </div>
-                      )}
-                      
-                      <div className="text-center">
-                        <h3 className="font-semibold">{currentResource.title}</h3>
-                        <p className="text-sm text-muted-foreground">{currentResource.description}</p>
-                      </div>
-
-                      {/* Video Player for YouTube content */}
-                      {currentResource.type === 'video' && selectedVideoResource && (
-                        <div className="aspect-video mb-4">
-                          <iframe
-                            src={currentResource.videoUrl}
-                            title={currentResource.title}
-                            className="w-full h-full rounded-md"
-                            allowFullScreen
-                            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                          />
-                        </div>
-                      )}
-
-                      {/* Audio Player for audio content */}
-                      {currentResource.type === 'audio' && currentResource.audioUrl && (
-                        <div className="mb-4">
-                          <audio 
-                            controls 
-                            className="w-full"
-                            preload="metadata"
-                            src={currentResource.audioUrl}
-                          >
-                            Your browser does not support the audio element.
-                          </audio>
-                        </div>
-                      )}
-
-                      {/* Progress Bar - Only show for non-video content */}
-                      {currentResource.type !== 'video' && (
-                        <div className="space-y-2">
-                          <div className="w-full bg-secondary rounded-full h-2 relative overflow-hidden">
-                            <div 
-                              className="absolute left-0 top-0 h-full bg-primary rounded-full transition-all duration-1000"
-                              style={{ width: `${duration > 0 ? (currentTime / duration) * 100 : 0}%` }}
-                            />
-                          </div>
-                          <div className="flex justify-between text-xs text-muted-foreground">
-                            <span>{formatTime(currentTime)}</span>
-                            <span>{formatTime(duration)}</span>
-                          </div>
-                        </div>
-                      )}
-
-                      {/* Player Controls - Only show for non-video content */}
-                      {currentResource.type !== 'video' && (
-                        <>
-                          <div className="flex items-center justify-center gap-4">
-                            <Button size="sm" variant="outline" onClick={handleRestart}>
-                              <RotateCcw className="h-4 w-4" />
-                            </Button>
-                            <Button size="lg" onClick={handlePlayPause}>
-                              {isPlaying ? <Pause className="h-5 w-5" /> : <Play className="h-5 w-5" />}
-                            </Button>
-                            <Button size="sm" variant="outline" onClick={handleStop}>
-                              <Square className="h-4 w-4" />
-                            </Button>
-                          </div>
-
-                          {/* Volume Control */}
-                          <div className="flex items-center gap-2">
-                            <Button 
-                              size="sm" 
-                              variant="ghost" 
-                              onClick={() => setIsMuted(!isMuted)}
-                            >
-                              {isMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
-                            </Button>
-                            <input
-                              type="range"
-                              min="0"
-                              max="1"
-                              step="0.1"
-                              value={isMuted ? 0 : volume}
-                              onChange={(e) => {
-                                const newVolume = parseFloat(e.target.value);
-                                setVolume(newVolume);
-                                setIsMuted(newVolume === 0);
-                              }}
-                              className="flex-1"
-                              title="Volume control"
-                              aria-label="Volume control"
-                            />
-                          </div>
-                        </>
-                      )}
-
-                      {/* Transcript */}
-                      <div className="mt-4">
-                        <h4 className="font-medium mb-2">
-                          {currentResource.type === 'video' ? 'Video Details:' : 'Audio Details:'}
-                        </h4>
-                        <div className="text-sm text-muted-foreground bg-secondary/50 p-3 rounded-md max-h-32 overflow-y-auto">
-                          {currentResource.transcript}
-                        </div>
-                      </div>
-                    </>
-                  ) : (
-                    <div className="text-center text-muted-foreground py-8">
-                      <Play className="h-12 w-12 mx-auto mb-4 opacity-50" />
-                      <p>Select a video or audio to begin</p>
-                    </div>
-                  )}
-                </CardContent>
-              </Card>
-            </div>
+          {categories.length > 0 && (
+            <select aria-label="Filter by category" className={`${authFieldStyle} border px-3 capitalize`}
+              value={category} onChange={(event) => setCategory(event.target.value)}>
+              <option value="all">All categories</option>
+              {categories.map((itemCategory) => <option key={itemCategory} value={itemCategory}>{itemCategory}</option>)}
+            </select>
           )}
         </div>
-
-        {/* YouTube Video Modal */}
       </div>
-    </Layout>
+
+      <section aria-labelledby="resource-heading">
+        <h2 id="resource-heading" className="mb-3 font-display text-2xl font-medium">{activeTab}</h2>
+        {visible.length === 0 ? (
+          <div className={`${duskPanel} p-6`} role="status">
+            <p>No resources match these filters.</p>
+            <Button variant="outline" className={`${flowSecondary} mt-4`} onClick={() => { setSearch(''); setCategory('all'); }}>
+              Clear filters
+            </Button>
+          </div>
+        ) : (
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {visible.map((item) => {
+              const isMedia = activeTab === 'Videos' || activeTab === 'Audio';
+              const cover = item.youtubeId ? `https://img.youtube.com/vi/${item.youtubeId}/hqdefault.jpg` : item.image;
+              const external = item.link ?? item.url;
+              return (
+                <article key={item.title} className={`${duskTile} flex min-w-0 flex-col overflow-hidden`}>
+                  {cover && <img src={cover} alt="" loading="lazy" className="aspect-[2/1] w-full bg-[var(--color-paper-2)] object-cover" />}
+                  <div className="flex flex-1 flex-col gap-3 p-4">
+                    <div className="flex-1">
+                      <h3 className="font-display text-lg font-medium">{item.title}</h3>
+                      <p className={duskMuted}>{item.desc || item.provider || item.author || item.source}</p>
+                    </div>
+                    {isMedia ? (
+                      <Button variant="outline" className={`${flowSecondary} self-start`} onClick={() => setPlaying(item)}>
+                        <Play aria-hidden="true" /> {activeTab === 'Videos' ? 'Watch video' : 'Play audio'}
+                      </Button>
+                    ) : external && (
+                      <Button asChild variant="outline" className={`${flowSecondary} self-start`}>
+                        <a href={external} target="_blank" rel="noopener noreferrer">
+                          {item.linkLabel || (activeTab === 'Books' ? 'View book' : 'Read article')} <ArrowUpRight aria-hidden="true" />
+                        </a>
+                      </Button>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      <Dialog open={Boolean(playing)} onOpenChange={(open) => { if (!open) setPlaying(null); }}>
+        {playing && (
+          <DialogContent className="w-[calc(100%-2rem)] overflow-auto rounded-[var(--radius-card)] border-[var(--color-rule)] bg-[var(--color-paper)] sm:rounded-[var(--radius-card)]">
+            <DialogTitle className="pr-6 font-display text-xl">{playing.title}</DialogTitle>
+            <DialogDescription>{playing.provider || playing.desc}</DialogDescription>
+            {playing.youtubeId ? (
+              <>
+                <iframe src={`https://www.youtube-nocookie.com/embed/${playing.youtubeId}`} title={playing.title}
+                  allowFullScreen className="aspect-video w-full rounded-[var(--radius-inner)]" />
+                <a className="text-sm text-[var(--color-accent)] underline underline-offset-4" href={playing.url} target="_blank" rel="noopener noreferrer">Open on YouTube</a>
+              </>
+            ) : (
+              <audio key={playing.url} controls preload="metadata" src={playing.url} className="w-full">
+                Your browser does not support audio playback.
+              </audio>
+            )}
+          </DialogContent>
+        )}
+      </Dialog>
+    </DuskPage>
   );
 }

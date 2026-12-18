@@ -1,322 +1,140 @@
-import React, { useState, useEffect } from 'react';
-import { useAuth } from '../contexts/AuthContext';
-import { apiService, Session as ApiSession } from '../services/api';
-import { Layout } from '@/components/Layout';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { useEffect, useState } from 'react';
+import { ArrowRight, Calendar, Loader2, MessageCircle } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { DuskPage, duskMuted, duskPanel, duskTile } from '@/components/DuskPage';
+import { flowPrimary, flowSecondary } from '@/components/GuidedFlow';
 import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
-import { 
-  Select, 
-  SelectContent, 
-  SelectItem, 
-  SelectTrigger, 
-  SelectValue 
-} from '@/components/ui/select';
-import { 
-  Clock, 
-  MessageCircle, 
-  Users, 
-  CheckCircle, 
-  XCircle, 
-  AlertTriangle,
-  TrendingUp,
-  Activity,
-  Calendar,
-  Timer,
-  User,
-  ArrowRight
-} from 'lucide-react';
-import { format, formatDistance } from 'date-fns';
-import { useNavigate } from 'react-router-dom';
+import { useAuth } from '@/contexts/AuthContext';
+import { apiService, type Session } from '@/services/api';
 
-interface SessionStats {
-  waiting: number;
-  active: number;
-  closed: number;
-  escalated: number;
-  total: number;
-}
+const filters = [
+  ['all', 'All sessions'], ['waiting', 'Waiting'], ['active', 'Active'],
+  ['closed', 'Closed'], ['escalated', 'Escalated'], ['available', 'Available sessions']
+] as const;
 
-interface Session extends ApiSession {
-  userRole?: 'patient' | 'helper';
-  waitingMinutes?: number;
-  activeDurationMinutes?: number;
-  durationMinutes?: number;
-  urgencyScore?: number;
-}
+type Filter = typeof filters[number][0];
+type SessionRow = Session & { durationMinutes?: number; activeDurationMinutes?: number };
 
-
-
-const MySessionsPage: React.FC = () => {
-  const { user } = useAuth();
-  const navigate = useNavigate();
-  const [allSessions, setAllSessions] = useState<Session[]>([]);
-  const [availableSessions, setAvailableSessions] = useState<Session[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [availableLoading, setAvailableLoading] = useState(false);
-  const [sessionFilter, setSessionFilter] = useState('all');
-
-  const fetchAllSessions = async () => {
-    try {
-      setLoading(true);
-      const response = await apiService.getMySessions({
-        status: sessionFilter === 'all' ? undefined : sessionFilter,
-        limit: 50
-      });
-      setAllSessions(response.sessions || []);
-    } catch (error) {
-      console.error('Failed to fetch sessions:', error);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const fetchAvailableSessions = async () => {
-    try {
-      setAvailableLoading(true);
-      const response = await apiService.getAvailableSessions({
-        helperType: user?.role, // peer or counselor
-        limit: 20
-      });
-      setAvailableSessions(response.sessions || []);
-    } catch (error) {
-      console.error('Failed to fetch available sessions:', error);
-    } finally {
-      setAvailableLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    if (sessionFilter === 'available') {
-      fetchAvailableSessions();
-    } else {
-      fetchAllSessions();
-    }
-  }, [sessionFilter]);
-
-  const getStatusColor = (status: string) => {
-    switch (status) {
-      case 'waiting': return 'bg-yellow-100 text-yellow-800';
-      case 'active': return 'bg-green-100 text-green-800';
-      case 'closed': return 'bg-gray-100 text-gray-800';
-      case 'escalated': return 'bg-red-100 text-red-800';
-      default: return 'bg-gray-100 text-gray-800';
-    }
-  };
-
-  const getSeverityColor = (severity: string) => {
-    switch (severity) {
-      case 'mild': return 'bg-blue-100 text-blue-800';
-      case 'moderate': return 'bg-yellow-100 text-yellow-800';
-      case 'severe': return 'bg-orange-100 text-orange-800';
-      case 'critical': return 'bg-red-100 text-red-800';
-      default: return 'bg-gray-100 text-gray-800';
-    }
-  };
-
-  const handleSessionClick = (sessionId: string) => {
-    navigate(`/sessions/${sessionId}`);
-  };
-
-  const handleAcceptSession = async (sessionId: string) => {
-    try {
-      await apiService.acceptSession(sessionId, "Hi! I'm here to help you. How are you feeling right now?");
-      fetchAllSessions();
-      fetchAvailableSessions(); // Also refresh available sessions
-    } catch (error) {
-      console.error('Failed to accept session:', error);
-    }
-  };
-
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div>
-      </div>
-    );
-  }
-
-  const StatCard = ({ title, value, icon: Icon, description, color = "bg-primary" }: any) => (
-    <Card>
-      <CardContent className="p-6">
-        <div className="flex items-center justify-between">
-          <div>
-            <p className="text-sm font-medium text-muted-foreground">{title}</p>
-            <p className="text-2xl font-bold">{value}</p>
-            {description && <p className="text-xs text-muted-foreground mt-1">{description}</p>}
-          </div>
-          <div className={`p-3 rounded-lg ${color}`}>
-            <Icon className="h-6 w-6 text-white" />
-          </div>
-        </div>
-      </CardContent>
-    </Card>
-  );
-
-  const SessionCard = ({ session, showActions = false }: { session: Session; showActions?: boolean }) => (
-    <Card className="hover:shadow-md transition-shadow cursor-pointer" onClick={() => handleSessionClick(session._id)}>
-      <CardContent className="p-4">
-        <div className="flex items-start justify-between mb-3">
-          <div className="flex-1">
-            <h3 className="font-semibold text-sm">{session.title}</h3>
-            <p className="text-xs text-muted-foreground mt-1 line-clamp-2">{session.description}</p>
-          </div>
-          <div className="flex flex-col gap-1 ml-4">
-            <Badge className={`text-xs ${getStatusColor(session.status)}`}>
-              {session.status}
-            </Badge>
-            <Badge className={`text-xs ${getSeverityColor(session.severity)}`}>
-              {session.severity}
-            </Badge>
-          </div>
-        </div>
-        
-        <div className="flex items-center justify-between text-xs text-muted-foreground">
-          <div className="flex items-center gap-4">
-            <span className="flex items-center gap-1">
-              <User className="h-3 w-3" />
-              {session.helperType}
-            </span>
-            <span className="flex items-center gap-1">
-              <Calendar className="h-3 w-3" />
-              {format(new Date(session.createdAt), 'MMM dd, HH:mm')}
-            </span>
-            {session.waitingMinutes && (
-              <span className="flex items-center gap-1 text-yellow-600">
-                <Clock className="h-3 w-3" />
-                Waiting {session.waitingMinutes}m
-              </span>
-            )}
-            {session.activeDurationMinutes && (
-              <span className="flex items-center gap-1 text-green-600">
-                <Timer className="h-3 w-3" />
-                Active {session.activeDurationMinutes}m
-              </span>
-            )}
-            {session.durationMinutes && (
-              <span className="flex items-center gap-1">
-                <Timer className="h-3 w-3" />
-                {session.durationMinutes}m total
-              </span>
-            )}
-          </div>
-          
-          {showActions && session.status === 'waiting' && (
-            <Button 
-              size="sm" 
-              onClick={(e) => {
-                e.stopPropagation();
-                handleAcceptSession(session._id);
-              }}
-            >
-              Accept
-            </Button>
-          )}
-        </div>
-      </CardContent>
-    </Card>
-  );
-
-  return (
-    <Layout>
-      <div className="space-y-6 p-6">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div>
-            <h1 className="text-2xl font-bold">My Sessions</h1>
-            <p className="text-muted-foreground text-sm">
-              {user?.role === 'patient' ? 'Track your support sessions and progress' :
-               user?.role === 'peer' ? 'Manage your peer support sessions' :
-               user?.role === 'counselor' ? 'View your counseling sessions and caseload' :
-               'Session management interface'}
-            </p>
-          </div>
-
-          <div className="flex items-center gap-3">
-            <Select value={sessionFilter} onValueChange={(val) => setSessionFilter(val)}>
-              <SelectTrigger className="w-[190px] bg-card border-border text-foreground hover:bg-muted/40 focus:ring-primary shadow-sm">
-                <SelectValue placeholder="All Sessions" />
-              </SelectTrigger>
-              <SelectContent className="bg-card border-border text-foreground shadow-xl">
-                <SelectItem value="all">All Sessions</SelectItem>
-                <SelectItem value="waiting">Waiting</SelectItem>
-                <SelectItem value="active">Active</SelectItem>
-                <SelectItem value="closed">Closed</SelectItem>
-                <SelectItem value="escalated">Escalated</SelectItem>
-                {['peer', 'counselor'].includes(user?.role || '') && (
-                  <SelectItem value="available">Available Sessions</SelectItem>
-                )}
-              </SelectContent>
-            </Select>
-          </div>
-        </div>
-
-        {sessionFilter === 'available' && ['peer', 'counselor'].includes(user?.role || '') ? (
-          <Card>
-            <CardHeader>
-              <div className="flex items-center justify-between">
-                <div>
-                  <CardTitle>Available Sessions</CardTitle>
-                  <CardDescription>
-                    Sessions waiting for {user?.role} support - sorted by urgency
-                  </CardDescription>
-                </div>
-                <Button 
-                  variant="outline" 
-                  size="sm" 
-                  onClick={fetchAvailableSessions}
-                  disabled={availableLoading}
-                >
-                  {availableLoading ? 'Refreshing...' : 'Refresh'}
-                </Button>
-              </div>
-            </CardHeader>
-            <CardContent>
-              <div className="space-y-3">
-                {availableLoading ? (
-                  <div className="text-center py-8">
-                    <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary mx-auto"></div>
-                    <p className="text-muted-foreground mt-2">Loading available sessions...</p>
-                  </div>
-                ) : availableSessions.length === 0 ? (
-                  <div className="text-center py-8">
-                    <Users className="h-12 w-12 mx-auto text-muted-foreground mb-4" />
-                    <h3 className="text-lg font-semibold mb-2">No sessions available</h3>
-                    <p className="text-muted-foreground">
-                      All sessions are currently being handled. Check back later.
-                    </p>
-                  </div>
-                ) : (
-                  availableSessions.map((session) => (
-                    <SessionCard key={session._id} session={session} showActions={true} />
-                  ))
-                )}
-              </div>
-            </CardContent>
-          </Card>
-        ) : (
-          <div className="space-y-3">
-            {allSessions.length === 0 ? (
-              <Card>
-                <CardContent className="p-8 text-center">
-                  <MessageCircle className="h-12 w-12 mx-auto text-muted-foreground mb-4" />
-                  <h3 className="text-lg font-semibold mb-2">No sessions found</h3>
-                  <p className="text-muted-foreground">
-                    {sessionFilter === 'all' 
-                      ? "You haven't had any sessions yet." 
-                      : `No ${sessionFilter} sessions found.`}
-                  </p>
-                </CardContent>
-              </Card>
-            ) : (
-              allSessions.map((session) => (
-                <SessionCard key={session._id} session={session} />
-              ))
-            )}
-          </div>
-        )}
-      </div>
-    </Layout>
-  );
+const helperNames = { chatbot: 'AI assistant', peer: 'Peer support', counselor: 'Counselor' };
+const statusStyles = {
+  waiting: 'text-[var(--color-accent-2)]',
+  active: 'text-[var(--color-accent)]',
+  closed: 'text-[var(--color-muted)]',
+  escalated: 'text-destructive'
 };
 
-export default MySessionsPage;
+export default function MySessionsPage() {
+  const { user } = useAuth();
+  const helperRole = user?.role === 'peer' || user?.role === 'counselor' ? user.role : undefined;
+  const [sessions, setSessions] = useState<SessionRow[]>([]);
+  const [filter, setFilter] = useState<Filter>('all');
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
+  const [acceptError, setAcceptError] = useState('');
+  const [accepting, setAccepting] = useState<string | null>(null);
+  const [refresh, setRefresh] = useState(0);
+  const available = filter === 'available';
+
+  useEffect(() => {
+    let current = true;
+    setLoading(true);
+    setLoadError(false);
+    const request = available
+      ? apiService.getAvailableSessions({ helperType: helperRole, limit: 20 })
+      : apiService.getMySessions({ status: filter === 'all' ? undefined : filter, limit: 50 });
+    request.then(({ sessions: results }) => {
+      if (current) setSessions(results ?? []);
+    }).catch(() => {
+      if (current) {
+        setSessions([]);
+        setLoadError(true);
+      }
+    }).finally(() => {
+      if (current) setLoading(false);
+    });
+    return () => { current = false; };
+  }, [available, filter, helperRole, refresh]);
+
+  async function accept(session: SessionRow) {
+    if (accepting) return;
+    setAccepting(session._id);
+    setAcceptError('');
+    try {
+      await apiService.acceptSession(session._id, "Hi! I'm here to help you. How are you feeling right now?");
+      setRefresh((value) => value + 1);
+    } catch (cause) {
+      setAcceptError(cause instanceof Error ? cause.message : 'Could not accept this session.');
+    } finally {
+      setAccepting(null);
+    }
+  }
+
+  return (
+    <DuskPage title="My Sessions" description={helperRole ? 'Manage your support sessions and check for new requests.' : 'Find your support requests and pick up an existing session.'}>
+      <section aria-label="Session list" className={`${duskPanel} space-y-4 p-4 sm:p-6`}>
+        <div className="flex flex-wrap gap-2" role="group" aria-label="Filter sessions">
+          {filters.filter(([value]) => value !== 'available' || helperRole).map(([value, label]) => (
+            <Button key={value} type="button" aria-pressed={filter === value} variant={filter === value ? 'default' : 'outline'}
+              className={filter === value ? flowPrimary : flowSecondary}
+              onClick={() => {
+                if (value !== filter) {
+                  setAcceptError('');
+                  setLoading(true);
+                  setFilter(value);
+                }
+              }}>{label}</Button>
+          ))}
+        </div>
+        {acceptError && <p role="alert" className="text-sm text-destructive">{acceptError}</p>}
+        {available && (
+          <Button variant="outline" className={flowSecondary} onClick={() => setRefresh((value) => value + 1)} disabled={loading}>Refresh available sessions</Button>
+        )}
+        {loading ? (
+          <p role="status" className={`${duskMuted} flex items-center gap-2 py-5`}><Loader2 className="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" /> Loading sessions…</p>
+        ) : loadError ? (
+          <div className={`${duskTile} space-y-3 p-5`}>
+            <p role="alert">Couldn’t load sessions.</p>
+            <Button variant="outline" className={flowSecondary} onClick={() => setRefresh((value) => value + 1)}>Try again</Button>
+          </div>
+        ) : sessions.length === 0 ? (
+          <div className={`${duskTile} space-y-3 p-6`}>
+            <MessageCircle className="h-5 w-5 text-[var(--color-accent)]" aria-hidden="true" />
+            <h2 className="font-display text-xl">{available ? 'No sessions available' : 'No sessions found'}</h2>
+            <p className={duskMuted}>{filter === 'all' ? 'New support requests will appear here.' : 'There are no sessions in this view.'}</p>
+            {filter === 'all' && user?.role === 'patient' && <Button asChild className={flowPrimary}><Link to="/peer/request">Request peer support <ArrowRight aria-hidden="true" /></Link></Button>}
+          </div>
+        ) : (
+          <ul className="space-y-3">
+            {sessions.map((session) => (
+              <li key={session._id} className={`${duskTile} flex flex-wrap items-center justify-between gap-4 p-4`}>
+                <div className="min-w-0 flex-1 basis-40 space-y-1">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                    <span className={`${statusStyles[session.status]} capitalize`}>{session.status}</span>
+                    <span className="text-[var(--color-muted)]">{helperNames[session.helperType]}</span>
+                    <span className="capitalize text-[var(--color-muted)]">{session.severity} priority</span>
+                  </div>
+                  <h2 className="break-words font-display text-xl">{session.title || 'Support session'}</h2>
+                  {session.description && <p className={`${duskMuted} line-clamp-2 break-words`}>{session.description}</p>}
+                  <p className="flex flex-wrap items-center gap-2 text-xs text-[var(--color-muted)]">
+                    <Calendar size={13} aria-hidden="true" />
+                    <time dateTime={session.createdAt}>{new Date(session.createdAt).toLocaleDateString()}</time>
+                    {session.status === 'waiting' && typeof session.waitingMinutes === 'number' && <span>{session.waitingMinutes} min waiting</span>}
+                    {session.status === 'active' && typeof session.activeDurationMinutes === 'number' && <span>{session.activeDurationMinutes} min active</span>}
+                    {session.status === 'closed' && typeof session.durationMinutes === 'number' && <span>{session.durationMinutes} min</span>}
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {available && session.status === 'waiting' && <Button type="button" className={flowPrimary} disabled={accepting !== null}
+                    onClick={() => void accept(session)}>{accepting === session._id ? 'Accepting…' : 'Accept'}</Button>}
+                  <Button asChild variant="outline" className={flowSecondary}>
+                    <Link to={`/sessions/${session._id}`}>View session <ArrowRight aria-hidden="true" /></Link>
+                  </Button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </DuskPage>
+  );
+}

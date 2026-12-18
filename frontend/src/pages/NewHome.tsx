@@ -1,8 +1,9 @@
 /* Hallmark · theme: dusk (by request) · genre: modern-minimal · posture: committed */
 import React, { useState, useEffect, useRef } from 'react';
 import { Shield, Users, MessageCircle, Brain, Heart, ArrowRight, Lock, Phone, CheckCircle2, ChevronRight } from 'lucide-react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
+import { DuskBackdrop } from '@/components/DuskBackdrop';
 
 function useFadeInOnScroll() {
   const ref = useRef<HTMLDivElement>(null);
@@ -63,7 +64,7 @@ export default function NewHome() {
       title: "Active listening and grounding whenever you need an ear",
       message: "It sounds like you've been carrying a heavy weight lately. Would you like to try a 2-minute 4-7-8 breathing exercise together, or simply talk through what happened today?",
       options: ["Start 2-min breathing exercise", "I just want to vent", "Connect me to a real person"],
-      meta: "Always on · Completely confidential · Crisis-trained"
+      meta: "AI companion · Grounding exercises · Crisis resources"
     },
     peer: {
       tag: "Trained peer volunteers",
@@ -77,7 +78,7 @@ export default function NewHome() {
       title: "Professional mental healthcare for structured guidance",
       message: "Welcome to confidential counseling. We work together on evidence-based strategies (CBT, DBT, mindfulness) tailored to your personal goals and mental wellness plan.",
       options: ["Book initial intake session", "Browse licensed specialists", "Emergency support"],
-      meta: "Verified credentials · Encrypted clinical notes · Crisis escalation"
+      meta: "Counselor requests · Support sessions · Crisis resources"
     }
   };
 
@@ -103,8 +104,8 @@ export default function NewHome() {
     {
       step: "04",
       icon: Shield,
-      title: "Complete privacy protection",
-      description: "Anonymous sessions with zero identity verification required. End-to-end encrypted chats and automated session wiping upon exit."
+      title: "Privacy options",
+      description: "Start a session without providing a personal email address. Read how Calmify handles chats and account information in the Privacy Policy."
     }
   ];
 
@@ -153,17 +154,7 @@ export default function NewHome() {
 
       {/* ── Hero Section ── */}
       <section className="relative pt-32 pb-20 md:pt-40 md:pb-28 px-6 overflow-hidden">
-        {/* Dusk Landscape Wallpaper Background */}
-        <div className="absolute inset-0 pointer-events-none select-none overflow-hidden" aria-hidden="true">
-          <img
-            src="/dusk-bg.jpg"
-            alt="Dusk landscape"
-            className="w-full h-full object-cover object-center opacity-40 scale-100"
-          />
-          {/* Natural Dusk Scrim: Fades gently into slate paper */}
-          <div className="absolute inset-0 bg-gradient-to-b from-[var(--color-paper)]/30 via-[var(--color-paper)]/75 to-[var(--color-paper)]" />
-          <div className="absolute inset-0 bg-[radial-gradient(ellipse_75%_60%_at_50%_35%,transparent_20%,var(--color-paper)_90%)]" />
-        </div>
+        <DuskBackdrop />
 
         <div className="max-w-4xl mx-auto text-center relative z-10">
           {/* Headline */}
@@ -201,7 +192,7 @@ export default function NewHome() {
             <span className="text-[var(--color-rule)]">/</span>
             <span>Zero waitlist</span>
             <span className="text-[var(--color-rule)]">/</span>
-            <span>End-to-end encrypted</span>
+            <span>Role-based access</span>
           </div>
         </div>
 
@@ -374,7 +365,7 @@ export default function NewHome() {
               {
                 step: "03",
                 title: "Leave or stay connected",
-                desc: "Save your progress securely with an encrypted account or wipe the conversation clean as soon as you close the tab."
+                desc: "Sign in to revisit your progress. Review the Privacy Policy before sharing anything sensitive."
               }
             ].map((step) => (
               <div
@@ -409,18 +400,18 @@ export default function NewHome() {
             <div>
               <span className="text-xs text-[var(--color-accent)] font-medium block mb-2">Safety and ethics</span>
               <h2 className="text-3xl font-display font-medium text-[var(--color-ink)] leading-tight mb-4">
-                Your vulnerability deserves absolute privacy.
+                Know what you share.
               </h2>
               <p className="text-sm text-[var(--color-muted)] leading-relaxed mb-6">
-                Calmify is built on the standard that mental health support must be safe to explore. We never sell behavioral data, we support full anonymity, and our clinical protocols follow HIPAA guidelines.
+                Calmify is a project for exploring mental wellbeing tools. Read the Privacy Policy to understand how the app stores information and how the AI Assistant processes messages.
               </p>
 
               <div className="space-y-3">
                 {[
-                  "End-to-end encrypted messaging",
-                  "Anonymous sessions with one click",
-                  "Crisis protocol with immediate helpline routing",
-                  "Zero advertising and no data brokerage"
+                  "Role-based access messaging",
+                  "Anonymous sign-in option",
+                  "Crisis resources for urgent situations",
+                  "Privacy information for the AI Assistant"
                 ].map((point, i) => (
                   <div key={i} className="flex items-center gap-2.5 text-xs text-[var(--color-ink-2)]">
                     <CheckCircle2 className="w-4 h-4 text-[var(--color-accent)] flex-shrink-0" />
@@ -463,14 +454,15 @@ export default function NewHome() {
               <span className="font-display text-base text-[var(--color-ink)] font-medium">Calmify</span>
             </div>
             <p className="max-w-sm leading-relaxed">
-              Quiet, confidential mental healthcare for students, individuals, and communities.
+              A project for exploring mental wellbeing tools and support resources.
             </p>
           </div>
 
           <div className="flex flex-wrap gap-8">
             <a href="#capabilities" className="hover:text-[var(--color-ink)] transition-colors">Capabilities</a>
             <a href="#how-it-works" className="hover:text-[var(--color-ink)] transition-colors">How it works</a>
-            <a href="#privacy" className="hover:text-[var(--color-ink)] transition-colors">Privacy</a>
+            <Link to="/privacy" className="hover:text-[var(--color-ink)] transition-colors">Privacy Policy</Link>
+            <Link to="/terms" className="hover:text-[var(--color-ink)] transition-colors">Terms of Service</Link>
             <span
               onClick={() => navigate('/crisis')}
               className="text-[oklch(84%_0.10_25)] hover:underline cursor-pointer font-medium"
@@ -484,7 +476,7 @@ export default function NewHome() {
           <span>© 2026 Calmify. Built with care for human wellbeing.</span>
           <div className="flex items-center gap-1.5">
             <Lock className="w-3.5 h-3.5" />
-            <span>Encrypted and confidential</span>
+            <span>Privacy & safety</span>
           </div>
         </div>
       </footer>

@@ -1,12 +1,10 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Layout } from '@/components/Layout';
+import { FlowProgress, GuidedFlow, flowOption, flowPrimary, flowSecondary } from '@/components/GuidedFlow';
 import { useAuth } from '../contexts/AuthContext';
 import { apiService } from '../services/api';
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
-import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Separator } from "@/components/ui/separator";
@@ -20,7 +18,6 @@ import {
   AlertTriangle,
   Info,
   Heart,
-  Brain,
   MessageCircle,
   RefreshCw
 } from "lucide-react";
@@ -138,6 +135,12 @@ export default function AssessmentPage() {
   
   const [currentSection, setCurrentSection] = useState<'intro' | 'GAD-7' | 'PHQ-9' | 'GHQ-12' | 'impact' | 'results' | 'existing'>('intro');
   const [currentQuestion, setCurrentQuestion] = useState(0);
+  const [direction, setDirection] = useState('forward');
+  const questionHeading = useRef<HTMLHeadingElement>(null);
+
+  useEffect(() => {
+    questionHeading.current?.focus();
+  }, [currentSection, currentQuestion]);
   const [answers, setAnswers] = useState<Record<string, Record<number, number>>>({
     'GAD-7': {},
     'PHQ-9': {},
@@ -170,29 +173,6 @@ export default function AssessmentPage() {
     // Check for existing assessment
     checkForExistingAssessment();
   }, [isAuthenticated, user, navigate, isLoading]);
-
-  // Also check when the component mounts or when returning to the page
-  useEffect(() => {
-    const handleFocus = () => {
-      if (isAuthenticated && user?.role && ['patient', 'student'].includes(user.role)) {
-        checkForExistingAssessment();
-      }
-    };
-
-    const handleVisibilityChange = () => {
-      if (!document.hidden && isAuthenticated && user?.role && ['patient', 'student'].includes(user.role)) {
-        checkForExistingAssessment();
-      }
-    };
-
-    window.addEventListener('focus', handleFocus);
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    
-    return () => {
-      window.removeEventListener('focus', handleFocus);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    };
-  }, [isAuthenticated, user]);
 
   const checkForExistingAssessment = async () => {
     try {
@@ -310,6 +290,7 @@ export default function AssessmentPage() {
   };
 
   const handleNext = () => {
+    setDirection('forward');
     const questions = getCurrentQuestionnaireQuestions();
     
     if (currentQuestion < questions.length - 1) {
@@ -329,6 +310,11 @@ export default function AssessmentPage() {
   };
 
   const handlePrevious = () => {
+    setDirection('back');
+    if (currentSection === 'GAD-7' && currentQuestion === 0) {
+      setCurrentSection('intro');
+      return;
+    }
     if (currentQuestion > 0) {
       setCurrentQuestion(prev => prev - 1);
     } else {
@@ -496,8 +482,6 @@ export default function AssessmentPage() {
         setExistingAssessment(response.data.assessment);
         setHasExistingAssessment(true);
         
-        // Refresh the assessment status to ensure proper state
-        await checkForExistingAssessment();
       } else {
         console.error('Failed to save assessment:', response.error);
       }
@@ -545,7 +529,7 @@ If you are experiencing thoughts of self-harm or suicide, please contact emergen
 
   if (!isAuthenticated || (user?.role && !['patient', 'student'].includes(user.role))) {
     return (
-      <Layout >
+      <GuidedFlow wide>
         <div className="max-w-4xl mx-auto p-6">
           <Alert variant="destructive">
             <AlertTriangle className="h-4 w-4" />
@@ -553,40 +537,39 @@ If you are experiencing thoughts of self-harm or suicide, please contact emergen
               Access denied. Mental health assessments are only available to patients.
             </AlertDescription>
           </Alert>
-          <Button onClick={() => navigate('/dashboard')} className="mt-4" variant="outline">
+          <Button onClick={() => navigate('/')} className="mt-4" variant="outline">
             <ArrowLeft className="h-4 w-4 mr-2" />
             Go Back
           </Button>
         </div>
-      </Layout>
+      </GuidedFlow>
     );
   }
 
   if (checkingExisting) {
     return (
-      <Layout >
-        <div className="flex items-center justify-center min-h-screen">
+      <GuidedFlow wide>
+        <div className="flex items-center justify-center min-h-48">
           <div className="flex items-center gap-2">
             <Loader2 className="h-6 w-6 animate-spin" />
             <span>Checking for existing assessment...</span>
           </div>
         </div>
-      </Layout>
+      </GuidedFlow>
     );
   }
 
   if (currentSection === 'existing' && hasExistingAssessment && existingAssessment) {
     return (
-      <Layout >
-        <div className="max-w-4xl mx-auto p-6">
-          <Card>
-            <CardHeader className="text-center">
+      <GuidedFlow wide>
+        <div className="register-step">
+            <CardHeader className="px-0 pt-0 text-center">
               <div className="flex items-center justify-center gap-2 mb-4">
                 <ClipboardList className="h-8 w-8 text-primary" />
                 <CardTitle className="text-2xl">Previous Assessment Found</CardTitle>
               </div>
             </CardHeader>
-            <CardContent className="space-y-6">
+            <CardContent className="space-y-6 px-0 pb-0">
               <Alert>
                 <Info className="h-4 w-4" />
                 <AlertDescription>
@@ -683,89 +666,58 @@ If you are experiencing thoughts of self-harm or suicide, please contact emergen
                   <RefreshCw className="h-4 w-4 mr-2" />
                   Take New Assessment
                 </Button>
-                <Button onClick={() => navigate('/dashboard')} variant="ghost">
+                <Button onClick={() => navigate('/')} variant="ghost">
                   Return Home
                 </Button>
               </div>
             </CardContent>
-          </Card>
         </div>
-      </Layout>
+      </GuidedFlow>
     );
   }
 
   if (currentSection === 'intro') {
     return (
-      <Layout >
-        <div className="max-w-4xl mx-auto p-6">
-          <Card>
-            <CardHeader className="text-center">
-              <div className="flex items-center justify-center gap-2 mb-4">
-                <Brain className="h-8 w-8 text-primary" />
-                <CardTitle className="text-2xl">Mental Health Assessment</CardTitle>
-              </div>
-            </CardHeader>
-            <CardContent className="space-y-6">
-              <div className="text-center">
-                <p className="text-lg text-muted-foreground mb-6">
-                  This comprehensive assessment includes three standardized questionnaires to evaluate your mental health and wellbeing.
-                </p>
-              </div>
-
-              <div className="grid gap-4">
-                {Object.entries(questionnaires).map(([key, questionnaire]) => (
-                  <Card key={key}>
-                    <CardContent className="p-4">
-                      <h3 className="font-semibold text-lg mb-2">{questionnaire.title}</h3>
-                      <p className="text-sm text-muted-foreground">{questionnaire.description}</p>
-                      <p className="text-xs text-muted-foreground mt-2">
-                        {questionnaire.questions.length} questions
-                      </p>
-                    </CardContent>
-                  </Card>
-                ))}
-              </div>
-
-              <Alert>
-                <Info className="h-4 w-4" />
-                <AlertDescription>
-                  <strong>Important:</strong> This assessment takes approximately 10-15 minutes to complete. 
-                  Your responses are confidential and will help us provide personalized support recommendations.
-                  This assessment is not a substitute for professional medical diagnosis.
-                </AlertDescription>
-              </Alert>
-
-              <div className="flex justify-center">
-                <Button 
-                  onClick={() => {
-                    setAssessmentStartTime(new Date());
-                    setCurrentSection('GAD-7');
-                  }} 
-                  size="lg"
-                >
-                  Start Assessment
-                  <ArrowRight className="h-4 w-4 ml-2" />
-                </Button>
-              </div>
-            </CardContent>
-          </Card>
+      <GuidedFlow>
+        <div className="register-step space-y-5" data-direction={direction}>
+          <h1 ref={questionHeading} tabIndex={-1} className="font-display text-3xl font-medium outline-none">Mental Health Assessment</h1>
+          <p className="text-sm text-[var(--color-ink-2)]">
+            Answer one question at a time about anxiety, mood, and general wellbeing. The assessment is a screening tool and cannot provide a diagnosis.
+          </p>
+          <ul className="divide-y divide-[var(--color-rule)] rounded-[var(--radius-inner)] border border-[var(--color-rule)] bg-[var(--color-paper)]/65 px-4">
+            {Object.entries(questionnaires).map(([key, questionnaire]) => (
+              <li key={key} className="flex items-center justify-between gap-3 py-3 text-sm">
+                <span>{questionnaire.title}</span>
+                <span className="shrink-0 text-[var(--color-muted)]">{questionnaire.questions.length} questions</span>
+              </li>
+            ))}
+            <li className="flex justify-between gap-3 py-3 text-sm">
+              <span>Daily impact</span><span className="shrink-0 text-[var(--color-muted)]">1 question</span>
+            </li>
+          </ul>
+          <Button className={`${flowPrimary} w-full`} onClick={() => {
+            if (Object.values(answers).every((section) => !Object.keys(section).length)) {
+              setAssessmentStartTime(new Date());
+            }
+            setDirection('forward');
+            setCurrentSection('GAD-7');
+          }}>Start Assessment <ArrowRight aria-hidden="true" /></Button>
         </div>
-      </Layout>
+      </GuidedFlow>
     );
   }
 
   if (currentSection === 'results') {
     return (
-      <Layout >
-        <div className="max-w-4xl mx-auto p-6">
-          <Card>
-            <CardHeader className="text-center">
+      <GuidedFlow wide>
+        <div className="register-step">
+            <CardHeader className="px-0 pt-0 text-center">
               <div className="flex items-center justify-center gap-2 mb-4">
                 <CheckCircle className="h-8 w-8 text-green-600" />
                 <CardTitle className="text-2xl">Assessment Complete</CardTitle>
               </div>
             </CardHeader>
-            <CardContent className="space-y-6">
+            <CardContent className="space-y-6 px-0 pb-0">
               <div className="grid gap-6">
                 <div className="text-center">
                   <h3 className="text-lg font-semibold mb-4">Your Results</h3>
@@ -881,7 +833,7 @@ If you are experiencing thoughts of self-harm or suicide, please contact emergen
                   <RefreshCw className="h-4 w-4 mr-2" />
                   Take New Assessment
                 </Button>
-                <Button onClick={() => navigate('/dashboard')} variant="ghost">
+                <Button onClick={() => navigate('/')} variant="ghost">
                   Return Home
                 </Button>
               </div>
@@ -916,16 +868,15 @@ If you are experiencing thoughts of self-harm or suicide, please contact emergen
                 </p>
               </div>
             </CardContent>
-          </Card>
         </div>
-      </Layout>
+      </GuidedFlow>
     );
   }
 
   if (loading) {
     return (
-      <Layout >
-        <div className="flex items-center justify-center min-h-screen">
+      <GuidedFlow wide>
+        <div className="flex items-center justify-center min-h-48">
           <div className="flex flex-col items-center gap-4">
             <Loader2 className="h-8 w-8 animate-spin" />
             <span className="text-lg">Calculating your results...</span>
@@ -934,121 +885,49 @@ If you are experiencing thoughts of self-harm or suicide, please contact emergen
             )}
           </div>
         </div>
-      </Layout>
+      </GuidedFlow>
     );
   }
 
-  // Current questionnaire view
   const questions = getCurrentQuestionnaireQuestions();
   const options = getCurrentQuestionnaireOptions();
   const currentAnswer = getCurrentAnswer();
-  const isLastQuestion = currentQuestion === questions.length - 1;
-  const sections = ['GAD-7', 'PHQ-9', 'GHQ-12', 'impact'];
   const isLastSection = currentSection === 'impact';
-
-  const currentQuestionText = currentSection === 'impact' 
-    ? impactQuestion.text 
-    : questions[currentQuestion]?.text;
-
-  const timeframe = currentSection === 'impact' 
-    ? ''
-    : questionnaires[currentSection as keyof typeof questionnaires]?.timeframe;
+  const questionnaire = questionnaires[currentSection as keyof typeof questionnaires];
+  const assessmentSections = ['GAD-7', 'PHQ-9', 'GHQ-12', 'impact'];
+  const sectionIndex = assessmentSections.indexOf(currentSection);
+  const sectionTitle = isLastSection ? 'Daily impact' : questionnaire?.title;
 
   return (
-    <Layout >
-      <div className="max-w-4xl mx-auto p-6">
-        <Card>
-          <CardHeader>
-            <div className="flex items-center gap-2 mb-4">
-              <ClipboardList className="h-6 w-6 text-primary" />
-              <CardTitle>
-                {currentSection === 'impact' 
-                  ? 'Functional Impact Assessment'
-                  : questionnaires[currentSection as keyof typeof questionnaires]?.title
-                }
-              </CardTitle>
-            </div>
-            <div className="space-y-2">
-              <div className="flex justify-between text-sm text-muted-foreground">
-                <span>
-                  {currentSection === 'impact' 
-                    ? 'Impact Question'
-                    : `Question ${currentQuestion + 1} of ${questions.length}`
-                  }
-                </span>
-                <span>{getProgress()}% Complete</span>
-              </div>
-              <Progress value={getProgress()} className="w-full" />
-            </div>
-          </CardHeader>
-
-          <CardContent className="space-y-6">
-            <div className="space-y-4">
-              {timeframe && (
-                <p className="text-sm text-muted-foreground italic">{timeframe}</p>
-              )}
-              
-              <h3 className="text-lg font-medium">
-                {currentQuestionText}
-              </h3>
-
-              <RadioGroup
-                value={currentAnswer?.toString() || ''}
-                onValueChange={handleAnswerChange}
-                className="space-y-3"
-              >
-                {options.map((option) => (
-                  <div key={option.value} className="flex items-center space-x-2">
-                    <RadioGroupItem 
-                      value={option.value.toString()} 
-                      id={`option-${option.value}`}
-                    />
-                    <Label 
-                      htmlFor={`option-${option.value}`}
-                      className="flex-1 cursor-pointer"
-                    >
-                      {option.text}
-                    </Label>
-                  </div>
-                ))}
-              </RadioGroup>
-            </div>
-
-            <div className="flex justify-between">
-              <Button
-                onClick={handlePrevious}
-                disabled={currentSection === 'GAD-7' && currentQuestion === 0}
-                variant="outline"
-              >
-                <ArrowLeft className="h-4 w-4 mr-2" />
-                Previous
-              </Button>
-
-              {isLastQuestion && isLastSection ? (
-                <Button
-                  onClick={calculateResults}
-                  disabled={currentAnswer === undefined}
-                >
-                  Calculate Results
-                  <CheckCircle className="h-4 w-4 ml-2" />
-                </Button>
-              ) : (
-                <Button
-                  onClick={handleNext}
-                  disabled={currentAnswer === undefined}
-                >
-                  Next
-                  <ArrowRight className="h-4 w-4 ml-2" />
-                </Button>
-              )}
-            </div>
-
-            <div className="text-center text-sm text-muted-foreground">
-              <p>All responses are confidential and will help provide personalized recommendations.</p>
-            </div>
-          </CardContent>
-        </Card>
+    <GuidedFlow>
+      <FlowProgress value={getProgress()} label="Assessment progress"
+        detail={`Part ${sectionIndex + 1} of ${assessmentSections.length} · Question ${currentQuestion + 1} of ${questions.length}`} />
+      <div key={`${currentSection}-${currentQuestion}`} className="register-step space-y-4" data-direction={direction}>
+        <p className="text-sm font-medium text-[var(--color-accent)]">{sectionTitle}</p>
+        <h1 ref={questionHeading} tabIndex={-1} id="assessment-question" className="font-display text-2xl font-medium outline-none sm:text-3xl">
+          {questions[currentQuestion]?.text}
+        </h1>
+        {!isLastSection && questionnaire?.timeframe && <p className="text-sm text-[var(--color-muted)]">{questionnaire.timeframe}</p>}
+        <fieldset aria-labelledby="assessment-question" className="grid gap-2">
+          {options.map((option) => (
+            <label key={option.value} className={flowOption}>
+              <input type="radio" name="assessment-answer" className="mt-0.5 accent-[var(--color-accent)]"
+                value={option.value} checked={currentAnswer === option.value}
+                onChange={(event) => handleAnswerChange(event.target.value)} />
+              <span>{option.text}</span>
+            </label>
+          ))}
+        </fieldset>
       </div>
-    </Layout>
+      <div className="mt-6 flex gap-3">
+        <Button type="button" variant="outline" className={flowSecondary} onClick={handlePrevious}>
+          <ArrowLeft aria-hidden="true" /> Back
+        </Button>
+        <Button type="button" className={`${flowPrimary} flex-1`} disabled={currentAnswer == null}
+          onClick={isLastSection ? calculateResults : handleNext}>
+          {isLastSection ? 'See results' : 'Continue'} <ArrowRight aria-hidden="true" />
+        </Button>
+      </div>
+    </GuidedFlow>
   );
 }

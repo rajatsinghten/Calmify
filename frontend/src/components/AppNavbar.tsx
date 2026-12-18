@@ -1,3 +1,5 @@
+import { useMemo } from "react";
+import animalAvatar from "animal-avatar-generator";
 import { NavLink, useNavigate, useLocation } from "react-router-dom";
 import { useAuth } from "../contexts/AuthContext";
 import { 
@@ -19,8 +21,7 @@ import {
   Shield,
   Clock,
   FileText,
-  Brain,
-  Menu
+  Brain
 } from "lucide-react";
 
 import {
@@ -32,6 +33,8 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Button } from "@/components/ui/button";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { displayName } from "@/lib/displayName";
 
 interface AppNavbarProps {
   currentRole: string;
@@ -94,6 +97,10 @@ export function AppNavbar({ currentRole }: AppNavbarProps) {
 
   const roleConfig = roleConfigs[currentRole as keyof typeof roleConfigs] || roleConfigs.patient;
   const IconComponent = roleConfig.icon;
+  const avatarSeed = user && !user.isAnonymous ? user._id : undefined;
+  const profilePicture = useMemo(() => avatarSeed
+    ? `data:image/svg+xml,${encodeURIComponent(animalAvatar(avatarSeed, { size: 96, blackout: false }))}`
+    : undefined, [avatarSeed]);
 
   // Find current page title
   const getCurrentPageTitle = () => {
@@ -127,7 +134,7 @@ export function AppNavbar({ currentRole }: AppNavbarProps) {
 
   const getUserDisplayName = () => {
     if (!user) return 'Calmify';
-    return user.profile?.preferredName || user.profile?.firstName || user.username || 'Patient';
+    return displayName(user);
   };
 
   const handleHomeClick = () => {
@@ -171,9 +178,16 @@ export function AppNavbar({ currentRole }: AppNavbarProps) {
           className="flex items-center gap-2.5 sm:gap-3 hover:bg-primary/10 rounded-lg p-1.5 sm:p-2 -m-2 transition-colors duration-200 group text-left"
           title="Click to go to home page"
         >
-          <div className="p-2 bg-primary/10 rounded-lg group-hover:bg-primary/20 transition-colors duration-200 flex-shrink-0 flex items-center justify-center">
-            <IconComponent className="h-5 w-5 text-primary" />
-          </div>
+          {profilePicture ? (
+            <Avatar className="h-9 w-9 border border-[var(--color-rule)]">
+              <AvatarImage src={profilePicture} alt="" />
+              <AvatarFallback>{getUserDisplayName().slice(0, 1).toUpperCase()}</AvatarFallback>
+            </Avatar>
+          ) : (
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 transition-colors group-hover:bg-primary/20">
+              <IconComponent className="h-5 w-5 text-primary" />
+            </div>
+          )}
           <div className="flex flex-col text-left justify-center min-w-0">
             <h2 className="font-semibold text-foreground group-hover:text-primary transition-colors duration-200 text-sm leading-tight truncate">
               {getUserDisplayName()}
@@ -211,12 +225,12 @@ export function AppNavbar({ currentRole }: AppNavbarProps) {
         <div className="flex items-center gap-2">
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button variant="ghost" size="icon">
-                <Menu className="h-5 w-5" />
+              <Button variant="ghost" size="icon" aria-label="Settings" className="rounded-full">
+                <Settings className="h-5 w-5" aria-hidden="true" />
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" side="bottom" className="w-56 mt-1">
-              <DropdownMenuLabel>Navigation</DropdownMenuLabel>
+              <DropdownMenuLabel>Settings</DropdownMenuLabel>
               <DropdownMenuSeparator />
               
               {/* Navigation Items */}
@@ -254,6 +268,14 @@ export function AppNavbar({ currentRole }: AppNavbarProps) {
                 <DropdownMenuSeparator />
               </div>
               
+              {location.pathname === '/chatbot' && (
+                <DropdownMenuItem asChild>
+                  <a href="https://icons8.com/" target="_blank" rel="noopener noreferrer">
+                    Dr. Sarah image credit
+                  </a>
+                </DropdownMenuItem>
+              )}
+
               {/* Home Link */}
               <DropdownMenuItem asChild>
                 <NavLink to="/" className="flex items-center gap-3 w-full">

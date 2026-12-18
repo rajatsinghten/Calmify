@@ -1,3 +1,4 @@
+import { displayName } from '@/lib/displayName';
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { apiService, Session } from '../services/api';
@@ -332,7 +333,7 @@ const PeerCounselorDashboard: React.FC = () => {
                               {session.patientId && typeof session.patientId === 'object' && (
                                 <div className="flex items-center gap-1 mt-2 text-sm text-muted-foreground">
                                   <User className="h-4 w-4" />
-                                  Patient: {session.patientId.profile?.preferredName || session.patientId.username}
+                                  Patient: {displayName(session.patientId, 'Patient')}
                                 </div>
                               )}
                             </div>

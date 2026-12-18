@@ -1,0 +1,15 @@
+.auth-field {
+  color: var(--color-ink);
+  background: var(--color-paper);
+  caret-color: var(--color-ink);
+  color-scheme: dark;
+}
+
+.auth-field::placeholder {
+  color: var(--color-muted);
+}
+
+.auth-field:-webkit-autofill {
+  -webkit-text-fill-color: var(--color-ink);
+  box-shadow: 0 0 0 100px var(--color-paper) inset;
+}

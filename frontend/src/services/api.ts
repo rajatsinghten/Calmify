@@ -47,6 +47,7 @@ interface User {
     firstName?: string;
     lastName?: string;
     preferredName?: string;
+    avatar?: string;
     age?: number;
     phoneNumber?: string;
   };

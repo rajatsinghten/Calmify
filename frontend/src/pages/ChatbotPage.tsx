@@ -14,14 +14,13 @@ import { ChatInput } from "@/components/ChatInput";
 import { 
   Send, 
   User, 
-  Bot, 
   AlertTriangle, 
   Trash2, 
   RefreshCw, 
   MessageCircle, 
   Clock,
-  ChevronLeft,
-  ChevronRight,
+  PanelLeft,
+  PanelLeftClose,
   Plus,
   Calendar,
   Archive,
@@ -51,6 +50,16 @@ interface ChatSession {
   createdAt: Date;
 }
 
+const desktopChatLayout = '(min-width: 768px)';
+
+function SarahAvatar() {
+  return (
+    <span className="block h-full w-full overflow-hidden rounded-full">
+      <img src="/dr-sarah.jpg" alt="" className="h-full w-full scale-110 object-cover" />
+    </span>
+  );
+}
+
 export default function ChatbotPage() {
   const { user, isAuthenticated } = useAuth();
   const navigate = useNavigate();
@@ -60,7 +69,7 @@ export default function ChatbotPage() {
   const [isTyping, setIsTyping] = useState(false);
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [crisisDetected, setCrisisDetected] = useState(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(() => window.matchMedia(desktopChatLayout).matches);
   const [currentSessionId, setCurrentSessionId] = useState<string>("current");
   const [pastSessions, setPastSessions] = useState<ChatSession[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
@@ -69,6 +78,23 @@ export default function ChatbotPage() {
   const [crisisEscalated, setCrisisEscalated] = useState(false);
   const [bookedCounselorMessageIds, setBookedCounselorMessageIds] = useState<Set<string>>(new Set());
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const historyToggle = useRef<HTMLButtonElement>(null);
+  const mobileHistoryClose = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (historyOpen && !window.matchMedia(desktopChatLayout).matches) {
+      mobileHistoryClose.current?.focus();
+    }
+  }, [historyOpen]);
+
+  const closeHistory = () => {
+    setHistoryOpen(false);
+    historyToggle.current?.focus();
+  };
+
+  const closeHistoryOnMobile = () => {
+    if (!window.matchMedia(desktopChatLayout).matches) closeHistory();
+  };
 
 
 
@@ -143,7 +169,7 @@ export default function ChatbotPage() {
     // Add welcome message
     const welcomeMessage: Message = {
       id: 'welcome',
-      text: `Hello${user?.profile?.preferredName ? ` ${user.profile.preferredName}` : ''}! I'm Dr. Sarah, a clinical psychologist here to support you. I specialize in helping people navigate their mental health journey with compassion and evidence-based approaches. How are you feeling today, and what would you like to talk about?`,
+      text: `Hello${user?.profile?.preferredName ? ` ${user.profile.preferredName}` : ''}! I’m Dr. Sarah, Calmify’s AI assistant. I can listen, help you reflect, or guide you through a grounding exercise. What would you like to talk about today?`,
       isBot: true,
       timestamp: new Date()
     };
@@ -331,26 +357,30 @@ export default function ChatbotPage() {
 
   return (
     <Layout>
-      <div className="flex h-[calc(100vh-4rem)] bg-gradient-to-br from-primary/5 to-background">
-        {/* Sidebar - Past Chats */}
-        <div className={`bg-gradient-to-b from-primary/5 to-primary/10 backdrop-blur-sm border-r border-primary/20 transition-all duration-300 flex flex-col ${
-          sidebarCollapsed ? 'w-0 overflow-hidden' : 'w-80'
-        }`}>
-          {/* Sidebar Header */}
-          <div className="p-4 border-b border-primary/20 flex-shrink-0 bg-card/50 backdrop-blur-sm">
-            <div className="flex items-center justify-between mb-3">
-              <h2 className="font-semibold text-foreground">Chat History</h2>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
-                className="hover:bg-primary/10"
-              >
-                <ChevronLeft className="h-4 w-4" />
+      <div className="relative isolate flex h-[calc(100dvh-4rem)] bg-gradient-to-br from-primary/5 to-background"
+        onKeyDown={(event) => {
+          if (event.key === "Escape" && historyOpen) closeHistory();
+        }}>
+        {historyOpen && (
+          <button type="button" aria-label="Dismiss chat history" tabIndex={-1} onClick={closeHistory}
+            className="absolute inset-0 z-10 bg-background/70 md:hidden" />
+        )}
+
+        <aside id="chat-history" aria-labelledby="chat-history-title" hidden={!historyOpen}
+          className={`${historyOpen ? 'flex' : 'hidden'} absolute inset-y-0 left-0 z-20 w-[min(20rem,calc(100%-3rem))] shrink-0 flex-col border-r border-primary/20 bg-card md:static md:z-auto md:w-72 lg:w-80`}>
+          <div className="shrink-0 border-b border-primary/20 p-4">
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <h2 id="chat-history-title" className="font-semibold text-foreground">Chat History</h2>
+              <Button ref={mobileHistoryClose} type="button" variant="ghost" size="icon" onClick={closeHistory}
+                aria-label="Close chat history" className="rounded-full md:hidden">
+                <PanelLeftClose aria-hidden="true" />
               </Button>
             </div>
             <Button
-              onClick={startNewChat}
+              onClick={() => {
+                closeHistoryOnMobile();
+                void startNewChat();
+              }}
               className="w-full bg-primary hover:bg-primary/90 text-primary-foreground"
               disabled={loading}
             >
@@ -374,6 +404,7 @@ export default function ChatbotPage() {
                       currentSessionId === "current" ? "bg-primary/10 border-primary/20" : ""
                     }`}
                     onClick={() => {
+                      closeHistoryOnMobile();
                       setCurrentSessionId("current");
                       if (activeChat) {
                         loadActiveChat();
@@ -427,7 +458,10 @@ export default function ChatbotPage() {
                     className={`p-3 cursor-pointer transition-colors hover:bg-accent/50 ${
                       currentSessionId === session._id ? "bg-primary/10 border-primary/20" : ""
                     }`}
-                    onClick={() => loadPastSession(session._id)}
+                    onClick={() => {
+                      closeHistoryOnMobile();
+                      void loadPastSession(session._id);
+                    }}
                   >
                     <div className="flex items-start gap-2">
                       <MessageCircle className="h-4 w-4 text-muted-foreground mt-0.5 flex-shrink-0" />
@@ -459,38 +493,24 @@ export default function ChatbotPage() {
               </div>
             </ScrollArea>
           </div>
-        </div>
+        </aside>
 
-        {/* Main Chat Area */}
-        <div className="flex-1 flex flex-col h-[calc(100vh-4rem)]">
-          {/* Sidebar toggle button when collapsed */}
-          {sidebarCollapsed && (
-            <div className="absolute top-4 left-4 z-10">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setSidebarCollapsed(false)}
-                className="bg-card shadow-md border-border"
-              >
-                <ChevronRight className="h-4 w-4" />
-              </Button>
-            </div>
-          )}
-
-          {/* Header */}
+        <div className="flex min-w-0 flex-1 flex-col">
           <ChatHeader
-            title="Calmify AI assistant"
-            subtitle={loadingActiveChat 
-              ? "Loading conversation..." 
-              : crisisDetected 
-              ? "Crisis support mode - I'm here to help" 
-              : "Compassionate mental health support"}
-            icon={loadingActiveChat ? (
-              <RefreshCw className="h-5 w-5 text-primary animate-spin" />
-            ) : (
-              <Bot className="h-6 w-6 text-primary" />
-            )}
+            title="Dr. Sarah"
+            subtitle="AI Assistant"
+            icon={<SarahAvatar />}
+            leading={
+              <Button ref={historyToggle} type="button" variant="ghost" size="icon"
+                className="shrink-0 rounded-full"
+                aria-label={historyOpen ? "Hide chat history" : "Show chat history"}
+                aria-expanded={historyOpen} aria-controls="chat-history"
+                onClick={historyOpen ? closeHistory : () => setHistoryOpen(true)}>
+                <PanelLeft aria-hidden="true" />
+              </Button>
+            }
             badges={[
+              ...(loadingActiveChat ? [{ text: "Loading conversation…", variant: "secondary" as const }] : []),
               ...(currentSessionId !== "current" ? [{ text: "Past Session", variant: "outline" as const }] : []),
               ...(crisisDetected ? [{ text: "Crisis", variant: "destructive" as const }] : [])
             ]}
@@ -555,7 +575,7 @@ export default function ChatbotPage() {
                         message.isBot ? 'bg-primary/15 border border-primary/20' : 'bg-secondary/15 border border-secondary/25'
                       }`}>
                         {message.isBot ? (
-                          <Bot className="h-4 w-4 text-primary" strokeWidth={1.5} />
+                          <SarahAvatar />
                         ) : (
                           <User className="h-4 w-4 text-secondary" strokeWidth={1.5} />
                         )}
@@ -614,7 +634,7 @@ export default function ChatbotPage() {
                   <div className="flex justify-start">
                     <div className="flex gap-3 max-w-[80%]">
                       <div className="w-8 h-8 rounded-full bg-primary/15 border border-primary/20 flex items-center justify-center flex-shrink-0">
-                        <Bot className="h-4 w-4 text-primary" />
+                        <SarahAvatar />
                       </div>
                       <Card className="p-3 bg-card/90 backdrop-blur-sm border border-border shadow-sm">
                         <div className="flex space-x-1">

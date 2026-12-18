@@ -9,6 +9,7 @@ import { HomeRedirect } from "./components/HomeRedirect";
 import { RoleBasedRoute } from "./components/RoleBasedRoute";
 import LoginPage from "./pages/LoginPage";
 import RegisterPage from "./pages/RegisterPage";
+import ProjectPolicyPage from "./pages/ProjectPolicyPage";
 import ChatbotPage from "./pages/ChatbotPage";
 import MeditationPage from "./pages/MeditationPage";
 import RequestPeerSupportPage from "./pages/RequestPeerSupportPage";
@@ -50,6 +51,8 @@ const App = () => (
             } />
             <Route path="/login" element={<LoginPage />} />
             <Route path="/register" element={<RegisterPage />} />
+            <Route path="/terms" element={<ProjectPolicyPage policy="terms" />} />
+            <Route path="/privacy" element={<ProjectPolicyPage policy="privacy" />} />
             <Route path="/chatbot" element={
               <RoleBasedRoute allowedRoles={['patient']}>
                 <ChatbotPage />
