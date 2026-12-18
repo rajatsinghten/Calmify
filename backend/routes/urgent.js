@@ -333,17 +333,6 @@ router.post('/alert',
       // If open session exists, escalate it
       if (session && session.status !== 'closed') {
         await care.escalateSession(String(session._id), 'critical', 'Crisis alert triggered by user');
-
-        await messaging.createMessage({
-          sessionId,
-          senderId: req.user._id,
-          message: 'Crisis alert recorded. If you are in immediate danger, contact emergency services directly.',
-          senderRole: 'system',
-          messageType: 'escalation',
-          metadata: {
-            urgencyLevel: 'critical'
-          }
-        });
       }
 
       res.status(201).json({

@@ -45,6 +45,9 @@ export function attachRealtimeGateway(
   });
 
   io.use(createSocketAuthenticator(presence));
+  const pendingAITimers = new Set<ReturnType<typeof setTimeout>>();
+  const inFlightAIReplies = new Set<Promise<void>>();
+  let acceptingAIReplies = true;
   // Socket.io connection handling
   io.on('connection', async (socket) => {
     const client = socket as AuthenticatedSocket;
@@ -311,39 +314,53 @@ export function attachRealtimeGateway(
         });
 
         // Check if AI should respond (for chatbot sessions)
-        if (session.helperType === 'chatbot' && isPatient) {
-          setTimeout(async () => {
-            try {
-              const aiResponseData = await generateAIResponse(newMessage, session, client.user);
+        if (session.helperType === 'chatbot' && isPatient && acceptingAIReplies) {
+          const timer = setTimeout(() => {
+            pendingAITimers.delete(timer);
+            if (!acceptingAIReplies) return;
+            const task = (async () => {
+              try {
+                const aiResponseData = await generateAIResponse(newMessage, session, client.user);
 
-              const aiMessage = await persistence.createMessage({
-                sessionId: sessionId,
-                senderId: client.userId,
-                message: aiResponseData.content.text,
-                senderRole: 'chatbot',
-                messageType: 'text',
-                metadata: aiResponseData.metadata
-              });
+                const aiMessage = await persistence.createMessage({
+                  sessionId: sessionId,
+                  senderId: client.userId,
+                  message: aiResponseData.content.text,
+                  senderRole: 'chatbot',
+                  messageType: 'text',
+                  metadata: aiResponseData.metadata
+                });
 
-              await care.incrementSessionMessageCount(session._id);
+                await care.incrementSessionMessageCount(session._id);
 
-              io.to(`session_${sessionId}`).emit('new-message', {
-                message: {
-                  _id: aiMessage._id,
-                  sessionId: aiMessage.sessionId,
-                  senderId: aiMessage.senderId,
-                  message: aiMessage.message,
-                  senderRole: aiMessage.senderRole,
-                  messageType: aiMessage.messageType,
-                  createdAt: aiMessage.createdAt,
-                  isAI: true
-                },
-                timestamp: new Date()
-              });
-            } catch (aiError) {
-              console.error('AI response error:', aiError);
-            }
+                io.to(`session_${sessionId}`).emit('new-message', {
+                  message: {
+                    _id: aiMessage._id,
+                    sessionId: aiMessage.sessionId,
+                    senderId: aiMessage.senderId,
+                    message: aiMessage.message,
+                    senderRole: aiMessage.senderRole,
+                    messageType: aiMessage.messageType,
+                    createdAt: aiMessage.createdAt,
+                    isAI: true
+                  },
+                  timestamp: new Date()
+                });
+              } catch (aiError) {
+                console.error('AI response error:', aiError);
+                client.emit('error', {
+                  event: 'ai-response',
+                  sessionId,
+                  message: 'AI assistant is temporarily unavailable. Please try again shortly.'
+                });
+              }
+            })();
+            inFlightAIReplies.add(task);
+            void task.finally(() => {
+              inFlightAIReplies.delete(task);
+            });
           }, Math.random() * 2000 + 1000);
+          pendingAITimers.add(timer);
         }
 
       } catch (error) {
@@ -907,6 +924,17 @@ export function attachRealtimeGateway(
       console.error('Error joining session rooms:', error);
     }
   });
+
+  const originalClose = io.close.bind(io);
+  io.close = async (fn?: (err?: Error) => void) => {
+    acceptingAIReplies = false;
+    for (const timer of pendingAITimers) {
+      clearTimeout(timer);
+    }
+    pendingAITimers.clear();
+    await Promise.allSettled(inFlightAIReplies);
+    await originalClose(fn);
+  };
 
   return io;
 }

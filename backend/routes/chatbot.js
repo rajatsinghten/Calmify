@@ -232,25 +232,12 @@ router.post('/assess',
               }
             );
 
+            const io = req.app?.get?.('io') || null;
             if (typeof crisisDetection.sendEmergencyNotifications === 'function') {
-              await crisisDetection.sendEmergencyNotifications(crisisAlert);
+              await crisisDetection.sendEmergencyNotifications(crisisAlert, io);
             }
             if (crisisSeverity === 'critical' && typeof crisisDetection.createCriticalCounselorRequest === 'function') {
               await crisisDetection.createCriticalCounselorRequest(crisisAlert);
-            }
-
-            const io = req.app?.get?.('io');
-            if (io) {
-              io.to('crisis_responders').emit('crisis-alert', {
-                alert: {
-                  _id: crisisAlert._id,
-                  severity: crisisAlert.severity,
-                  user: req.user._id,
-                  source: 'chatbot_phq9_item9',
-                  confidence: crisisAlert.triggerContent?.confidence
-                },
-                timestamp: new Date()
-              });
             }
           } catch (crisisError) {
             console.error('Error creating crisis alert for PHQ-9 Item 9:', crisisError);
