@@ -1,5 +1,14 @@
 const mongoose = require('mongoose');
 
+const citationSchema = new mongoose.Schema({
+  documentId: String,
+  title: String,
+  source: String,
+  version: String,
+  category: String,
+  score: Number
+}, { _id: false });
+
 const aiChatMessageSchema = new mongoose.Schema({
   role: {
     type: String,
@@ -11,6 +20,7 @@ const aiChatMessageSchema = new mongoose.Schema({
     required: true,
     maxlength: 5000
   },
+  citations: { type: [citationSchema], default: undefined },
   timestamp: {
     type: Date,
     default: Date.now
@@ -66,11 +76,12 @@ aiChatSchema.index({ crisisDetected: 1 });
 const MAX_STORED_MESSAGES = 200;
 
 // Method to add a message (with bounded message window to prevent unbounded document growth)
-aiChatSchema.methods.addMessage = function(role, content, crisisDetected = false) {
+aiChatSchema.methods.addMessage = function(role, content, crisisDetected = false, citations) {
   this.messages.push({
     role,
     content,
     crisisDetected,
+    citations,
     timestamp: new Date()
   });
 

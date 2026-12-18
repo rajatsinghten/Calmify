@@ -9,6 +9,7 @@ const { auth } = require('../utils');
 const { AIChat } = require('../models');
 const crisisDetection = require('../utils/crisisDetection');
 const { redactPII, validateAIOutput } = require('../utils/aiChatbot');
+const { ragService, withKnowledgeContext } = require('../services/ragService');
 
 const router = express.Router();
 
@@ -186,14 +187,22 @@ router.post('/chat',
 
       let responseText;
       let isAIGenerated = false;
+      let citations = [];
+      let ragDegraded = false;
 
       // Try Groq AI first (redacting direct PII and validating output safety)
       if (groqClient) {
         try {
+          // Crisis handling takes precedence over knowledge retrieval. This
+          // route uses the global corpus until accounts have verified tenancy.
+          const knowledge = !crisisDetected && process.env.RAG_ENABLED !== 'false'
+            ? await ragService.retrieveContext({ query: trimmedMessage })
+            : null;
+          ragDegraded = knowledge?.degraded ?? false;
           const messages = [
             {
               role: 'system',
-              content: PSYCHOLOGY_EXPERT_PROMPT
+              content: withKnowledgeContext(PSYCHOLOGY_EXPERT_PROMPT, knowledge)
             }
           ];
 
@@ -222,6 +231,7 @@ router.post('/chat',
           if (validated.safe) {
             responseText = validated.text;
             isAIGenerated = true;
+            citations = knowledge?.citations ?? [];
           }
         } catch (aiError) {
           console.error('Groq AI error:', aiError.message);
@@ -244,7 +254,7 @@ router.post('/chat',
       }
 
       // Add bot response to chat with crisis information
-      await chat.addMessage('assistant', responseText, crisisDetected);
+      await chat.addMessage('assistant', responseText, crisisDetected, citations.length ? citations : undefined);
 
       res.json({
         success: true,
@@ -252,6 +262,8 @@ router.post('/chat',
           response: responseText,
           conversationId: chat._id,
           isAIGenerated,
+          citations,
+          ragDegraded,
           crisisDetected,
           crisisInfo: crisisDetected ? {
             severity: crisisAnalysis.severity,

@@ -7,6 +7,7 @@ const Response = require('./Response');
 const Assessment = require('./Assessment');
 const Note = require('./Note');
 const AIChat = require('./AIChat');
+const KnowledgeDocument = require('./KnowledgeDocument');
 
 module.exports = {
   User,
@@ -17,5 +18,6 @@ module.exports = {
   Response,
   Assessment,
   Note,
-  AIChat
+  AIChat,
+  KnowledgeDocument
 };

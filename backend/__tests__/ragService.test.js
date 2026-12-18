@@ -1,0 +1,217 @@
+const { connectTestDb, clearTestDb, closeTestDb } = require('./helpers/testDb');
+const {
+  upsertKnowledgeDocument,
+  seedStarterCorpus,
+  searchApprovedChunks,
+  chunkText
+} = require('../infrastructure/rag/knowledgeStore');
+const { createRagService, redactQueryPII } = require('../services/ragService');
+const { toTransportRequest } = require('../infrastructure/assistant-client');
+const aiChatbot = require('../utils/aiChatbot');
+const request = require('supertest');
+const express = require('express');
+const { AIChat, User } = require('../models');
+const jwt = require('../utils/jwt');
+const KnowledgeDocument = require('../models/KnowledgeDocument');
+
+const mockCompletion = jest.fn();
+jest.mock('openai', () => jest.fn(() => ({ chat: { completions: { create: mockCompletion } } })));
+
+describe('Enterprise RAG Foundation', () => {
+  beforeAll(async () => {
+    await connectTestDb();
+  });
+
+  afterEach(async () => {
+    await clearTestDb();
+  });
+
+  afterAll(async () => {
+    await closeTestDb();
+  });
+
+  test('chunkText splits long documents with bounded chunks and overlap', () => {
+    const longText = Array.from({ length: 12 }, (_, i) => `Sentence number ${i + 1} explains a calm breathing exercise.`).join(' ');
+    const chunks = chunkText(longText, { documentId: 'doc-long', maxChunkChars: 200, overlapChars: 40 });
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks[0].chunkId).toBe('doc-long:0');
+    expect(chunks.every((c) => c.tokenEstimate > 0 && c.text.length <= 220)).toBe(true);
+  });
+
+  test('seedStarterCorpus is idempotent and retrieves grounded chunks with citations', async () => {
+    await seedStarterCorpus();
+    await seedStarterCorpus();
+
+    const service = createRagService();
+    const result = await service.retrieveContext({
+      query: 'I am feeling anxious and overwhelmed, can we try grounding?',
+      tenantId: 'global',
+      topK: 2
+    });
+
+    expect(result.degraded).toBe(false);
+    expect(result.chunks.length).toBeGreaterThan(0);
+    expect(result.citations.some((c) => c.documentId === 'grounding-54321')).toBe(true);
+    expect(result.contextBlock).toContain('5-4-3-2-1 Sensory Grounding Technique');
+  });
+
+  test('re-seeding preserves a revoked approval', async () => {
+    await seedStarterCorpus();
+    await KnowledgeDocument.updateOne({ documentId: 'breathing-box' }, { approved: false });
+    await seedStarterCorpus();
+    expect(await KnowledgeDocument.countDocuments({ documentId: 'breathing-box', approved: false })).toBe(1);
+  });
+
+  test('AI HTTP chat supplies Atlas-style retrieval to the model and persists its source references', async () => {
+    const savedKey = process.env.GROQ_API_KEY;
+    process.env.GROQ_API_KEY = 'test-key';
+    const app = express();
+    app.use(express.json());
+    try {
+      app.use('/api/ai', require('../routes/ai'));
+    } finally {
+      process.env.GROQ_API_KEY = savedKey;
+    }
+    await seedStarterCorpus();
+    const user = await User.create({ username: 'rag_http_patient', email: 'rag-http@example.test', password: 'Password1' });
+    mockCompletion.mockResolvedValueOnce({ choices: [{ message: { content: 'Try a gentle breath and count slowly.' } }] });
+
+    const res = await request(app).post('/api/ai/chat')
+      .set('Authorization', `Bearer ${jwt.generateAccessToken(user)}`)
+      .send({ message: 'How do I do box breathing for stress?' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data).toMatchObject({ isAIGenerated: true, ragDegraded: false });
+    expect(res.body.data.citations).toEqual(expect.arrayContaining([expect.objectContaining({ documentId: 'breathing-box' })]));
+    expect(mockCompletion.mock.calls.at(-1)[0].messages[0].content).toContain('Box Breathing for Acute Stress');
+    const chat = await AIChat.findById(res.body.data.conversationId).lean();
+    expect(chat.messages.at(-1).citations).toEqual(res.body.data.citations);
+  });
+
+  test('enforces strict tenant isolation and excludes unapproved documents', async () => {
+    await upsertKnowledgeDocument({
+      documentId: 'global-doc',
+      tenantId: 'global',
+      title: 'Shared Anxiety Guide',
+      category: 'coping',
+      source: 'Global Library',
+      approved: true,
+      tags: ['anxiety'],
+      content: 'Shared breathing support for anxiety symptoms.'
+    });
+    await upsertKnowledgeDocument({
+      documentId: 'tenant-a-doc',
+      tenantId: 'org-alpha',
+      title: 'Alpha Internal Anxiety Protocol',
+      category: 'coping',
+      source: 'Org Alpha HR',
+      approved: true,
+      tags: ['anxiety', 'alpha'],
+      content: 'Call the Org Alpha employee assistance line for anxiety support.'
+    });
+    await upsertKnowledgeDocument({
+      documentId: 'tenant-b-doc',
+      tenantId: 'org-beta',
+      title: 'Beta Internal Anxiety Protocol',
+      category: 'coping',
+      source: 'Org Beta HR',
+      approved: true,
+      tags: ['anxiety', 'beta'],
+      content: 'Confidential Org Beta protocol for anxiety support.'
+    });
+    await upsertKnowledgeDocument({
+      documentId: 'draft-doc',
+      tenantId: 'org-alpha',
+      title: 'Unapproved Anxiety Draft',
+      category: 'coping',
+      source: 'Draft',
+      approved: false,
+      tags: ['anxiety', 'alpha'],
+      content: 'This unapproved draft must never be retrieved.'
+    });
+
+    const alphaResults = await searchApprovedChunks({
+      query: 'alpha beta anxiety protocol',
+      tenantId: 'org-alpha',
+      topK: 10
+    });
+    const alphaIds = alphaResults.map((r) => r.documentId);
+
+    expect(alphaIds).toContain('tenant-a-doc');
+    expect(alphaIds).toContain('global-doc');
+    expect(alphaIds).not.toContain('tenant-b-doc');
+    expect(alphaIds).not.toContain('draft-doc');
+  });
+
+  test('redacts direct PII before passing query to retriever or embedder', async () => {
+    const received = { query: null, embedInput: null };
+    const service = createRagService({
+      embedder: async (text) => {
+        received.embedInput = text;
+        return [0.1, 0.2];
+      },
+      retriever: async ({ query }) => {
+        received.query = query;
+        return [];
+      }
+    });
+
+    const result = await service.retrieveContext({
+      query: 'Help with anxiety, email me at jane.doe@example.com or call 415-555-0199',
+      tenantId: 'org-alpha'
+    });
+
+    expect(result.redactedQuery).not.toContain('jane.doe@example.com');
+    expect(result.redactedQuery).not.toContain('415-555-0199');
+    expect(received.embedInput).toBe(result.redactedQuery);
+    expect(received.query).toBe(result.redactedQuery);
+    expect(redactQueryPII('SSN 123-45-6789')).toBe('SSN [SSN]');
+  });
+
+  test('degrades gracefully when retriever throws', async () => {
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const service = createRagService({
+      retriever: async () => {
+        throw new Error('vector store offline');
+      }
+    });
+
+    const result = await service.retrieveContext({ query: 'box breathing' });
+    expect(result.degraded).toBe(true);
+    expect(result.chunks).toEqual([]);
+    expect(result.citations).toEqual([]);
+    expect(result.contextBlock).toBe('');
+    warnSpy.mockRestore();
+  });
+
+  test('assistant-client forwards optional tenantId and user _id in transport payload', () => {
+    const payload = toTransportRequest(
+      { message: 'Need breathing help' },
+      { _id: '507f1f77bcf86cd799439011', tenantId: 'org-alpha' },
+      { _id: '507f1f77bcf86cd799439012', role: 'patient', anonymousId: false }
+    );
+    expect(payload.session).toEqual({ _id: '507f1f77bcf86cd799439011', tenantId: 'org-alpha' });
+    expect(payload.user).toEqual({ _id: '507f1f77bcf86cd799439012', role: 'patient', anonymousId: false });
+
+    const minimal = toTransportRequest(
+      { message: 'Hello' },
+      { _id: '507f1f77bcf86cd799439011' },
+      { role: 'patient' }
+    );
+    expect(minimal.session).toEqual({ _id: '507f1f77bcf86cd799439011' });
+    expect(minimal.user).toEqual({ role: 'patient', anonymousId: false });
+  });
+
+  test('aiChatbot.generateAIResponse attaches curated citations to response metadata', async () => {
+    await seedStarterCorpus();
+    const response = await aiChatbot.generateAIResponse(
+      { message: 'How do I do box breathing for stress?' },
+      { _id: 'rag-session-1', tenantId: 'global' },
+      { _id: 'rag-user-1', role: 'patient' }
+    );
+
+    expect(response.content?.text).toBeTruthy();
+    expect(Array.isArray(response.metadata?.citations)).toBe(true);
+    expect(response.metadata.citations.some((c) => c.documentId === 'breathing-box')).toBe(true);
+  });
+});

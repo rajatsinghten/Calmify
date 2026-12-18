@@ -13,6 +13,7 @@ never in source control.
 | `TRUST_PROXY_HOPS` | number of trusted reverse-proxy hops | `1` in production, otherwise `0` |
 | `API_RATE_LIMIT_MAX` | requests per 15-minute API window | `1000` |
 | `AI_RATE_LIMIT_MAX` | requests per 15-minute AI window | `60` |
+| `RAG_ENABLED` | set to `false` to disable Assistant knowledge retrieval | `true` |
 | `AUTH_RATE_LIMIT_MAX` | unsuccessful login requests per IP per 15-minute window | `30` |
 | `REDIS_URL` | Redis connection for shared rate limits and Socket.IO fanout | unset |
 | `REDIS_RATE_LIMIT_PREFIX` | namespace for distributed rate-limit keys | `calmify:rate-limit` |
@@ -33,3 +34,9 @@ Atlas project network access list. A successful Atlas MCP request verifies Atlas
 account access, and only the backend readiness endpoint verifies connectivity
 from the deployed process. If startup fails, check `mongodb.connection.retry`
 for the failure category and retry interval.
+
+Run `npm run seed:knowledge` from `backend/` with `MONGODB_URI` pointing to the
+target database. The command adds missing starter records to
+`knowledge_documents` and preserves existing records, including revoked approvals.
+The HTTP Assistant uses the global corpus. Its chat response includes the sources
+supplied to the model and indicates when a retrieval error degraded the response.

@@ -1,4 +1,5 @@
 const OpenAI = require('openai');
+const { ragService, withKnowledgeContext } = require('../services/ragService');
 
 // Initialize Groq client (OpenAI compatible)
 const initializeGroq = () => {
@@ -461,7 +462,25 @@ class AIChatbot {
       conversation.addMessage(messageText, true);
 
       const intent = conversation.detectIntent(messageText);
-      const response = await this.generateAIEnhancedResponse(intent, conversation, messageText);
+      const tenantId = session?.tenantId || safeUser?.tenantId || 'global';
+      const ragEnabled = process.env.RAG_ENABLED !== 'false';
+      const ragResult = ragEnabled
+        ? await ragService.retrieveContext({
+            query: messageText,
+            tenantId,
+            categories: intent?.intent === 'crisis' ? ['crisis', 'grounding'] : null,
+            topK: 3
+          })
+        : { chunks: [], citations: [], contextBlock: '', degraded: false };
+
+      const response = await this.generateAIEnhancedResponse(intent, conversation, messageText, ragResult);
+      if (response && typeof response === 'object') {
+        response.metadata = {
+          ...(response.metadata || {}),
+          ...(ragResult.citations.length > 0 ? { citations: ragResult.citations } : {}),
+          ...(ragResult.degraded ? { ragDegraded: true } : {})
+        };
+      }
 
       // Check if we need to escalate
       const shouldEscalate = await this.checkEscalationNeeds(intent, conversation, messageText);
@@ -484,7 +503,7 @@ class AIChatbot {
   /**
    * Generate AI-enhanced response using Groq LLM with PII redaction and output guardrails
    */
-  async generateAIEnhancedResponse(intent, conversation, messageText) {
+  async generateAIEnhancedResponse(intent, conversation, messageText, ragResult = null) {
     if (!groqClient) {
       return this.generateResponse(intent, conversation, messageText);
     }
@@ -498,7 +517,8 @@ class AIChatbot {
       }
 
       // Build system prompt with non-PII session context (no duplicated user message)
-      const systemPrompt = `${this.buildSystemPrompt(intentType, conversation)}\n${this.buildUserContext(conversation)}`.trim();
+      const baseSystemPrompt = `${this.buildSystemPrompt(intentType, conversation)}\n${this.buildUserContext(conversation)}`.trim();
+      const systemPrompt = withKnowledgeContext(baseSystemPrompt, ragResult);
 
       const messages = [
         {

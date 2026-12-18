@@ -50,10 +50,18 @@ function idValue(value) {
 
 function toTransportRequest(message, session, user) {
   const text = message?.message ?? message?.content?.text;
+  const tenantId = typeof session?.tenantId === 'string' && session.tenantId.trim()
+    ? session.tenantId.trim()
+    : (typeof user?.tenantId === 'string' && user.tenantId.trim() ? user.tenantId.trim() : undefined);
+  const userId = idValue(user?._id ?? user?.id);
   const request = {
     message: { message: text },
-    session: { _id: idValue(session?._id ?? session?.id) },
+    session: {
+      _id: idValue(session?._id ?? session?.id),
+      ...(tenantId ? { tenantId } : {}),
+    },
     user: {
+      ...(userId ? { _id: userId } : {}),
       role: typeof user?.role === 'string' ? user.role : undefined,
       anonymousId: Boolean(user?.anonymousId),
     },
