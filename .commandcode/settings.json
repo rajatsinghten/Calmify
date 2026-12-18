@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "Shell(curl -s https://kevintngo.github.io/looseleaf/)",
+      "Shell(curl -s https://raw.githubusercontent.com/kevintngo/looseleaf/main/README.md)",
+      "Shell(curl -s https://api.github.com/repos/kevintngo/looseleaf)",
+      "Shell(curl -s https://api.github.com/repos/kevintngo/looseleaf/contents/src)",
+      "Shell(curl -s https://raw.githubusercontent.com/kevintngo/looseleaf/main/src/index.css)",
+      "Shell(curl -s https://raw.githubusercontent.com/kevintngo/looseleaf/main/src/lib/ink/react.tsx)",
+      "Shell(curl -s https://raw.githubusercontent.com/kevintngo/looseleaf/main/tailwind.config.ts 2 > /dev/null)",
+      "Shell(curl -s https://raw.githubusercontent.com/kevintngo/looseleaf/main/tailwind.config.js)"
+    ],
+    "deny": [],
+    "defaultMode": "default"
+  }
+}
