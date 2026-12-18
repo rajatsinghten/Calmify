@@ -104,7 +104,7 @@ router.post('/message',
 
       // If crisis detected, potentially escalate session
       if (crisisAlert && crisisAlert.severity === 'critical') {
-        await care.escalateLoadedSession(session, 'critical', 'Crisis detected by AI chatbot');
+        await care.escalateSession(String(session._id), 'critical', 'Crisis detected by AI chatbot');
       }
 
       res.json({
@@ -486,12 +486,9 @@ router.post('/escalate',
       });
 
       if (availableHelper) {
-        session.helperId = availableHelper._id;
-        session.helperType = preferredHelperType;
-        session.status = 'active';
-        session.metadata = session.metadata || {};
-        session.metadata.escalationReason = sanitizedReason;
-        await care.saveSession(session);
+        await care.updateSession(String(session._id), {
+          helperId: String(availableHelper._id), helperType: preferredHelperType, status: 'active', escalationReason: sanitizedReason
+        }, session.status);
 
         await messaging.createMessage({
           sessionId,
@@ -511,11 +508,9 @@ router.post('/escalate',
           estimatedWaitTime: '1-2 minutes'
         });
       } else {
-        session.helperType = preferredHelperType;
-        session.status = 'waiting';
-        session.metadata = session.metadata || {};
-        session.metadata.escalationReason = sanitizedReason;
-        await care.saveSession(session);
+        await care.updateSession(String(session._id), {
+          helperType: preferredHelperType, status: 'waiting', escalationReason: sanitizedReason
+        }, session.status);
 
         res.json({
           message: 'Added to support queue',

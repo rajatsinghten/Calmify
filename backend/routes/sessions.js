@@ -166,7 +166,6 @@ router.post('/create',
         maxParticipants: parsedMaxParticipants,
         startedAt
       });
-      await session.populate('patientId', 'username profile anonymousId role preferences');
 
       const sanitizedSession = Session.sanitizeSessionForViewer(session, req.user);
 
@@ -615,7 +614,7 @@ router.put('/:id/escalate',
       const sessionId = req.params.id;
       const { newSeverity, reason } = req.body;
 
-      const session = await Session.findById(sessionId);
+      let session = await Session.findById(sessionId);
 
       if (!session) {
         return res.status(404).json({
@@ -658,18 +657,11 @@ router.put('/:id/escalate',
 
       const sanitizedReason = typeof reason === 'string' ? reason.trim() : '';
 
-      await care.escalateLoadedSession(session, newSeverity, sanitizedReason, {
-        allowDowngrade: access.isAdmin
+      session = await care.escalateSession(String(session._id), newSeverity, sanitizedReason, {
+        allowDowngrade: access.isAdmin,
+        targetCounselor: true,
+        includeParticipants: true
       });
-
-      // For critical escalations, ensure helperType targets counselor care without blindly overwriting helperId
-      if (newSeverity === 'critical' && session.helperType !== 'counselor') {
-        session.helperType = 'counselor';
-        await care.saveSession(session);
-      }
-
-      await session.populate('patientId', 'username profile anonymousId role preferences');
-      await session.populate('helperId', 'username profile anonymousId role preferences');
 
       res.json({
         message: 'Session escalated successfully',
@@ -691,7 +683,7 @@ router.post('/:id/close',
       const sessionId = req.params.id;
       const { rating, feedback, notes } = req.body;
 
-      const session = await Session.findById(sessionId);
+      let session = await Session.findById(sessionId);
 
       if (!session) {
         return res.status(404).json({
@@ -761,9 +753,10 @@ router.post('/:id/close',
         safeNotes = notes.trim();
       }
 
-      await care.endSession(session, safeNotes, safeRating, safeFeedback, {
+      session = await care.finishSession({
+        id: String(session._id), notes: safeNotes, rating: safeRating, feedback: safeFeedback,
         isPatient: access.isPatient && !access.isHelper && !access.isAdmin,
-        actorId: req.user._id
+        actorId: String(req.user._id)
       });
 
       res.json({
@@ -818,13 +811,10 @@ router.post('/:sessionId/start-chatbot',
         });
       }
 
-      // Convert to active chatbot session
-      session.helperType = 'chatbot';
-      session.status = 'active';
-      session.startedAt = session.startedAt || new Date();
-      session.helperId = null;
-
-      await care.saveSession(session);
+      const activeSession = await care.updateSession(String(session._id), {
+        helperType: 'chatbot', status: 'active',
+        startedAt: session.startedAt?.toISOString() ?? new Date().toISOString(), helperId: null
+      }, session.status);
 
       // Create welcome message from chatbot
       const welcomeMessage = await messaging.createMessage({
@@ -842,10 +832,10 @@ router.post('/:sessionId/start-chatbot',
       res.json({
         message: 'Chatbot session started successfully',
         session: {
-          _id: session._id,
-          status: session.status,
-          helperType: session.helperType,
-          startedAt: session.startedAt
+          _id: activeSession._id,
+          status: activeSession.status,
+          helperType: activeSession.helperType,
+          startedAt: activeSession.startedAt
         },
         welcomeMessage: {
           _id: welcomeMessage._id,
@@ -906,7 +896,7 @@ router.post('/:sessionId/accept',
         updateSet.helperType = 'counselor';
       }
 
-      const session = await care.acceptWaitingSession(req.params.sessionId, allowedTypes, updateSet);
+      const session = await care.acceptWaitingSession(req.params.sessionId, allowedTypes, JSON.parse(JSON.stringify(updateSet)));
 
       if (!session) {
         const existing = await Session.findById(req.params.sessionId).select('status helperId helperType');
@@ -934,13 +924,11 @@ router.post('/:sessionId/accept',
       }
 
       if (session.createdAt) {
-        const waitingTime = Math.round((now - session.createdAt) / (1000 * 60));
+        const waitingTime = Math.round((now - Date.parse(session.createdAt)) / (1000 * 60));
         await care.updateWaitingTime(session._id, waitingTime);
         session.waitingTime = waitingTime;
       }
 
-      await session.populate('patientId', 'username profile anonymousId role preferences');
-      await session.populate('helperId', 'username profile anonymousId role preferences');
 
       const sanitizedSession = Session.sanitizeSessionForViewer(session, req.user);
 
@@ -1070,25 +1058,19 @@ router.post('/:sessionId/decline',
         });
       }
 
-      session.metadata.declines.push({
-        helperId: req.user._id,
+      const declined = await care.declineWaitingSession({
+        id: String(session._id),
+        helperId: actorIdStr,
         helperRole: req.user.role,
-        reason: (typeof reason === 'string' && reason.trim()) ? reason.trim() : 'Helper unavailable',
-        declinedAt: new Date()
+        reason: (typeof reason === 'string' && reason.trim()) ? reason.trim() : 'Helper unavailable'
       });
-
-      if (session.metadata.offeredHelperId && session.metadata.offeredHelperId.toString() === actorIdStr) {
-        session.metadata.offeredHelperId = null;
-      }
-
-      session.markModified('metadata');
-      await care.saveSession(session);
+      if (!declined) return res.status(409).json({ error: 'Session changed before decline' });
 
       res.json({
         message: 'Session declined successfully',
         note: 'Session remains available for other helpers to accept',
         sessionStatus: session.status,
-        declinesCount: session.metadata.declines.length
+        declinesCount: declined.metadata.declines.length
       });
     } catch (error) {
       console.error('Decline session error:', error);
@@ -1195,13 +1177,11 @@ router.post('/:sessionId/end',
         });
       }
 
-      await care.endSession(session);
-      await session.populate('patientId', 'username profile anonymousId role preferences');
-      await session.populate('helperId', 'username profile anonymousId role preferences');
+      const ended = await care.finishSession({ id: String(session._id), includeParticipants: true });
 
       res.json({
         message: 'Session ended successfully',
-        session: Session.sanitizeSessionForViewer(session, req.user)
+        session: Session.sanitizeSessionForViewer(ended, req.user)
       });
     } catch (error) {
       console.error('End session error:', error);

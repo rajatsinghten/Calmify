@@ -3,12 +3,25 @@ const cors = require('cors');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 const mongoSanitize = require('express-mongo-sanitize');
-const { proxyHops } = require('../config/runtime');
+const {
+  proxyHops,
+  apiVersion,
+  apiPrefix,
+  requestBodyLimit,
+  rateLimits,
+} = require('../config/runtime');
 const { corsOriginValidator } = require('../config/cors');
+const { logger, requestContext, errorFields } = require('../config/logger');
 const { isMongoConnected } = require('../infrastructure/mongo');
+const { createRateLimitStore } = require('../infrastructure/rate-limit-store');
 const { mountRoutes } = require('./routes');
 
-function createApp({ isReady = isMongoConnected } = {}) {
+function createApp({
+  isReady = isMongoConnected,
+  beforeRoutes,
+  mountApiRoutes = mountRoutes,
+  delegatesAssistant = false,
+} = {}) {
   const app = express();
   app.set('trust proxy', proxyHops);
 
@@ -27,7 +40,8 @@ function createApp({ isReady = isMongoConnected } = {}) {
   // General API rate limiting (no bypasses)
   const limiter = rateLimit({
     windowMs: 15 * 60 * 1000, // 15 minutes
-    max: parseInt(process.env.API_RATE_LIMIT_MAX || '1000', 10),
+    max: rateLimits.api,
+    store: createRateLimitStore(`${process.env.BACKEND_SERVICE || 'api'}:api`),
     standardHeaders: true,
     legacyHeaders: false,
     message: {
@@ -38,7 +52,8 @@ function createApp({ isReady = isMongoConnected } = {}) {
   // Dedicated rate limiting for AI chat endpoints
   const aiLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
-    max: parseInt(process.env.AI_RATE_LIMIT_MAX || '60', 10),
+    max: rateLimits.ai,
+    store: createRateLimitStore(`${process.env.BACKEND_SERVICE || 'api'}:assistant-ai`),
     standardHeaders: true,
     legacyHeaders: false,
     message: {
@@ -52,7 +67,26 @@ function createApp({ isReady = isMongoConnected } = {}) {
     exposedHeaders: ['Retry-After', 'RateLimit-Limit', 'RateLimit-Remaining', 'RateLimit-Reset']
   }));
 
-  app.get('/api/health', (req, res) => {
+  app.use(requestContext);
+
+  // Keep existing clients on /api while making the versioned surface an exact alias.
+  // Rewriting before rate limits ensures both paths receive identical protection.
+  app.use((req, res, next) => {
+    const versionedPrefix = `${apiPrefix}/v${apiVersion}`;
+    const path = req.path.toLowerCase();
+    if (path !== versionedPrefix && !path.startsWith(`${versionedPrefix}/`)) {
+      return next();
+    }
+    res.set('API-Version', apiVersion);
+    req.url = `${apiPrefix}${req.url.slice(versionedPrefix.length)}`;
+    next();
+  });
+  app.use(apiPrefix, (req, res, next) => {
+    res.set('API-Version', apiVersion);
+    next();
+  });
+
+  app.get(`${apiPrefix}/health`, (req, res) => {
     const ready = isReady();
     res.status(ready ? 200 : 503).json({
       status: ready ? 'ok' : 'unavailable',
@@ -63,17 +97,25 @@ function createApp({ isReady = isMongoConnected } = {}) {
     });
   });
 
-  app.use('/api', limiter);
-  app.use('/api', (req, res, next) => {
+  app.use(apiPrefix, limiter);
+  app.use(apiPrefix, (req, res, next) => {
     if (isReady()) return next();
     res.set('Retry-After', '5').status(503).json({ error: 'Database temporarily unavailable' });
   });
-  app.use('/api/ai', aiLimiter);
-  app.use('/api/chatbot', aiLimiter);
+  // The assistant service enforces its own quota when requests are delegated
+  // through a gateway; retaining this host limiter would charge one request twice.
+  if (!delegatesAssistant) {
+    app.use(`${apiPrefix}/ai`, aiLimiter);
+    app.use(`${apiPrefix}/chatbot`, aiLimiter);
+  }
+
+  // Optional service gateway hook. It runs after shared API protections and
+  // before parsing, so a proxy can stream requests without duplicate parsing.
+  if (typeof beforeRoutes === 'function') app.use(beforeRoutes);
 
   // Body parsing & NoSQL injection sanitization middleware
-  app.use(express.json({ limit: '1mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '1mb' }));
+  app.use(express.json({ limit: requestBodyLimit }));
+  app.use(express.urlencoded({ extended: true, limit: requestBodyLimit }));
   app.use(mongoSanitize());
 
   app.get('/health', (req, res) => {
@@ -85,7 +127,7 @@ function createApp({ isReady = isMongoConnected } = {}) {
     });
   });
 
-  mountRoutes(app);
+  mountApiRoutes(app);
 
   // 404 handler
   app.use('*', (req, res) => {
@@ -97,7 +139,7 @@ function createApp({ isReady = isMongoConnected } = {}) {
 
   // Global error handler
   app.use((error, req, res, next) => {
-    console.error('Global error handler:', error);
+    logger.error('http.request.failed', errorFields(error, req));
 
     res.status(error.status || 500).json({
       error: process.env.NODE_ENV === 'production'

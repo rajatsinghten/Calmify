@@ -4,33 +4,45 @@ const { snapshot } = require('./snapshot');
 const participantFields = 'username profile anonymousId role preferences';
 
 const care = {
-  // Legacy handlers still hold hydrated sessions for reads and response rendering.
-  createSession(input) {
-    return Session.create(input);
+  async createSession(input) {
+    const session = await Session.create(input);
+    return snapshot(await session.populate('patientId', participantFields));
   },
-  saveSession(session) {
-    return session.save();
+  async finishSession({ id, notes, rating, feedback, isPatient, actorId, includeParticipants }) {
+    const session = await Session.findById(id).orFail();
+    await session.endSession(notes, rating, feedback, { isPatient, actorId });
+    if (includeParticipants) {
+      await session.populate('patientId helperId', participantFields);
+    }
+    return snapshot(session);
   },
-  endSession(session, ...details) {
-    return session.endSession(...details);
+  async declineWaitingSession({ id, helperId, helperRole, reason }) {
+    const session = await Session.findOneAndUpdate(
+      { _id: id, status: 'waiting', 'metadata.declines.helperId': { $ne: helperId } },
+      { $push: { 'metadata.declines': { helperId, helperRole, reason, declinedAt: new Date() } } },
+      { new: true }
+    );
+    if (!session) return null;
+    await Session.updateOne(
+      { _id: id, 'metadata.offeredHelperId': helperId },
+      { $set: { 'metadata.offeredHelperId': null } }
+    );
+    return snapshot(session);
   },
-  escalateLoadedSession(session, severity, reason, options) {
-    return session.escalateSession(severity, reason, options);
-  },
-  acceptWaitingSession(id, allowedTypes, assignment) {
-    return Session.findOneAndUpdate(
+  async acceptWaitingSession(id, allowedTypes, assignment) {
+    return snapshot(await Session.findOneAndUpdate(
       { _id: id, status: 'waiting', helperId: null, helperType: { $in: allowedTypes } },
       { $set: assignment },
       { new: true }
-    );
+    ).populate('patientId helperId', participantFields));
   },
-  claimCrisisSession(id, counselorId) {
+  async claimCrisisSession(id, counselorId) {
     const now = new Date();
-    return Session.findOneAndUpdate(
+    return snapshot(await Session.findOneAndUpdate(
       { _id: id, status: { $ne: 'closed' }, helperId: null },
       { $set: { helperId: counselorId, helperType: 'counselor', status: 'active', acceptedAt: now, startedAt: now } },
       { new: true }
-    );
+    ));
   },
   updateWaitingTime(id, waitingTime) {
     return Session.updateOne({ _id: id }, { $set: { waitingTime } });
@@ -64,15 +76,22 @@ const care = {
     const session = await Session.findById(sessionId).orFail();
     await session.incrementMessageCount();
   },
-  async updateSession(sessionId, { escalationReason, ...patch }) {
-    const session = await Session.findById(sessionId).orFail();
+  async updateSession(sessionId, { escalationReason, ...patch }, expectedStatus) {
+    const session = await Session.findOne({
+      _id: sessionId,
+      ...(expectedStatus === undefined ? {} : { status: expectedStatus })
+    }).orFail();
     session.set(patch);
     if (escalationReason !== undefined) session.set('metadata.escalationReason', escalationReason);
     await session.save();
+    return snapshot(session);
   },
-  async escalateSession(sessionId, severity, reason) {
+  async escalateSession(sessionId, severity, reason, { allowDowngrade, includeParticipants, targetCounselor } = {}) {
     const session = await Session.findById(sessionId).orFail();
-    await session.escalateSession(severity, reason);
+    if (targetCounselor && severity === 'critical') session.helperType = 'counselor';
+    await session.escalateSession(severity, reason, { allowDowngrade });
+    if (includeParticipants) await session.populate('patientId helperId', participantFields);
+    return snapshot(session);
   }
 };
 

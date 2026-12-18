@@ -1,28 +1,21 @@
 import crypto from 'node:crypto';
 import express, { type RequestHandler } from 'express';
-import rateLimit, { type Options } from 'express-rate-limit';
+import rateLimit, { MemoryStore, type Options, type Store } from 'express-rate-limit';
 import type { Account, Accounts } from './accounts';
 
-const authLimit = (windowMs: number, max: number, options: Partial<Options> = {}) => rateLimit({
+type RateLimitStoreFactory = (namespace: string) => Store;
+
+const authLimit = (storeFactory: RateLimitStoreFactory | undefined, namespace: string, windowMs: number, max: number, options: Partial<Options> = {}) => rateLimit({
   windowMs,
   max,
+  // Packages remain independently runnable: host applications opt into the
+  // distributed store; isolated package usage remains in-memory.
+  store: storeFactory ? storeFactory(namespace) : new MemoryStore(),
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many requests. Please try again later.' },
   ...options
 });
-const loginLimit = authLimit(15 * 60_000, Number(process.env.AUTH_RATE_LIMIT_MAX || 30), {
-  skipSuccessfulRequests: true,
-  requestWasSuccessful: (_req, res) => res.statusCode !== 401
-});
-const accountLoginLimit = authLimit(15 * 60_000, 5, {
-  keyGenerator: req => crypto.createHash('sha256').update(req.body.email).digest('hex'),
-  skipSuccessfulRequests: true,
-  requestWasSuccessful: (_req, res) => res.statusCode !== 401
-});
-const registerLimit = authLimit(60 * 60_000, 10);
-const anonymousLimit = authLimit(60 * 60_000, 20);
-const refreshLimit = authLimit(15 * 60_000, 60);
 
 const devErrorDetails = (error: unknown) => (
   process.env.NODE_ENV === 'development' && error instanceof Error ? error.message : undefined
@@ -57,10 +50,25 @@ interface IdentityDependencies {
     verifyRefreshToken(token: string): { id: string; type: string; tokenVersion?: number };
     accessTokenLifetime(token: string): number;
   };
+  rateLimitStore?: RateLimitStoreFactory;
+  loginFailureLimit?: number;
 }
 
-export function createIdentityRouter({ accounts, auth, validation, jwt }: IdentityDependencies) {
+export function createIdentityRouter({ accounts, auth, validation, jwt, rateLimitStore, loginFailureLimit = 30 }: IdentityDependencies) {
   const router = express.Router();
+  const serviceNamespace = process.env.BACKEND_SERVICE || 'identity';
+  const loginLimit = authLimit(rateLimitStore, `${serviceNamespace}:login:ip`, 15 * 60_000, loginFailureLimit, {
+    skipSuccessfulRequests: true,
+    requestWasSuccessful: (_req, res) => res.statusCode !== 401
+  });
+  const accountLoginLimit = authLimit(rateLimitStore, `${serviceNamespace}:login:account`, 15 * 60_000, 5, {
+    keyGenerator: req => crypto.createHash('sha256').update(req.body.email).digest('hex'),
+    skipSuccessfulRequests: true,
+    requestWasSuccessful: (_req, res) => res.statusCode !== 401
+  });
+  const registerLimit = authLimit(rateLimitStore, `${serviceNamespace}:register`, 60 * 60_000, 10);
+  const anonymousLimit = authLimit(rateLimitStore, `${serviceNamespace}:anonymous`, 60 * 60_000, 20);
+  const refreshLimit = authLimit(rateLimitStore, `${serviceNamespace}:refresh`, 15 * 60_000, 60);
 
   async function registerAccount(input: import('./accounts').NewAccount) {
     const claims = { _id: accounts.allocateId(), email: input.email, role: input.role, tokenVersion: 0 };

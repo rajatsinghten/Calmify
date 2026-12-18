@@ -719,7 +719,17 @@ async function rematchSession(sessionId, reason = 'helper-unavailable') {
       session.metadata.matchReasons = matchResult.matchReasons;
     }
 
-    await care.saveSession(session);
+    await care.updateSession(String(session._id), {
+      helperId: null,
+      'metadata.offeredHelperId': matchResult.helper ? String(matchResult.helper._id) : null,
+      'metadata.rematchReason': reason,
+      'metadata.rematchAttempts': session.metadata.rematchAttempts,
+      ...(matchResult.helper ? {
+        'metadata.offeredAt': session.metadata.offeredAt.toISOString(),
+        'metadata.matchScore': matchResult.matchScore,
+        'metadata.matchReasons': matchResult.matchReasons
+      } : {})
+    }, 'waiting');
     return matchResult;
   } catch (error) {
     console.error('Error rematching session:', error);

@@ -5,6 +5,8 @@ const { accounts } = require('../infrastructure/repositories/accounts');
 const { messaging } = require('../infrastructure/repositories/messaging');
 const { care } = require('../infrastructure/repositories/care');
 const { safety } = require('../infrastructure/repositories/safety');
+const { createRateLimitStore } = require('../infrastructure/rate-limit-store');
+const { rateLimits } = require('../config/runtime');
 
 const domainAuth = {
   requireAdmin: auth.requireAdmin,
@@ -16,39 +18,44 @@ const domainAuth = {
   }
 };
 
-// Route groups mark domain ownership while the API still runs in one process.
+// Each service process mounts only the routes in its own group.
 const routeGroups = {
   identity: {
-    auth: createIdentityRouter({ accounts, auth: domainAuth, jwt, validation })
+    auth: () => createIdentityRouter({
+      accounts, auth: domainAuth, jwt, validation,
+      rateLimitStore: createRateLimitStore,
+      loginFailureLimit: rateLimits.auth
+    })
   },
   care: {
-    sessions: require('../routes/sessions'),
-    questionnaires: require('../routes/questionnaires'),
-    responses: require('../routes/responses'),
-    results: require('../routes/results'),
-    assessment: require('../routes/assessment'),
-    notes: require('../routes/notes')
+    sessions: () => require('../routes/sessions'),
+    questionnaires: () => require('../routes/questionnaires'),
+    responses: () => require('../routes/responses'),
+    results: () => require('../routes/results'),
+    assessment: () => require('../routes/assessment'),
+    notes: () => require('../routes/notes')
   },
   messaging: {
-    messages: createMessagingRouter({ persistence: messaging, care, safety, auth: domainAuth, validation })
+    messages: () => createMessagingRouter({ persistence: messaging, care, safety, auth: domainAuth, validation })
   },
   safety: {
-    crisis: require('../routes/crisis'),
-    urgent: require('../routes/urgent')
+    crisis: () => require('../routes/crisis'),
+    urgent: () => require('../routes/urgent')
   },
   assistant: {
-    ai: require('../routes/ai'),
-    chatbot: require('../routes/chatbot')
+    ai: () => require('../routes/ai'),
+    chatbot: () => require('../routes/chatbot')
   },
   administration: {
-    admin: require('../routes/admin')
+    admin: () => require('../routes/admin')
   }
 };
 
-function mountRoutes(app) {
-  for (const routes of Object.values(routeGroups)) {
-    for (const [path, router] of Object.entries(routes)) {
-      app.use(`/api/${path}`, router);
+function mountRoutes(app, groups = Object.keys(routeGroups)) {
+  for (const group of groups) {
+    const routes = routeGroups[group];
+    for (const [path, createRouter] of Object.entries(routes)) {
+      app.use(`/api/${path}`, createRouter());
     }
   }
 }

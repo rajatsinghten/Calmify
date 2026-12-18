@@ -243,16 +243,15 @@ router.post('/:alertId/resolve',
         });
       }
 
-      await safety.resolveAlert(alert, req.user._id, action, notes, {
+      const resolved = await safety.resolveAlert({
+        id: String(alert._id), actorId: String(req.user._id), action, notes,
         followUpRequired: Boolean(followUpRequired && parsedFollowUpDate),
-        followUpDate: parsedFollowUpDate
+        followUpDate: parsedFollowUpDate?.toISOString()
       });
-
-      await alert.populate('user', 'username email profile preferences anonymousId');
 
       res.json({
         message: 'Crisis alert resolved',
-        alert: sanitizeAlertResponse(alert)
+        alert: sanitizeAlertResponse(resolved)
       });
     } catch (error) {
       console.error('Resolve alert error:', error.message);
@@ -304,26 +303,14 @@ router.post('/:alertId/escalate',
         });
       }
 
-      await safety.escalateAlert(alert, newSeverity, reason || '', req.user._id);
-
-      if (reason) {
-        alert.response = alert.response || {};
-        const noteLine = `Escalated by ${req.user.username}: ${reason}`;
-        const combined = alert.response.notes ? `${alert.response.notes}\n${noteLine}` : noteLine;
-        alert.response.notes = combined.slice(0, 1000);
-        await safety.saveAlert(alert);
-      }
-
-      await alert.populate('user', 'username email profile preferences anonymousId');
-
-      if (newSeverity === 'critical') {
-        const io = req.app?.get ? req.app.get('io') : null;
-        await crisisDetection.sendEmergencyNotifications(alert, io);
-      }
+      const escalated = await safety.escalateAlert({
+        id: String(alert._id), severity: newSeverity, reason: reason || '',
+        actorId: String(req.user._id), actorName: req.user.username
+      });
 
       res.json({
         message: 'Crisis alert escalated',
-        alert: sanitizeAlertResponse(alert)
+        alert: sanitizeAlertResponse(escalated)
       });
     } catch (error) {
       console.error('Escalate alert error:', error.message);
@@ -375,7 +362,6 @@ router.post('/create',
         },
         assignedTo: req.user._id
       });
-      await alert.populate('user', 'username email profile preferences anonymousId');
 
       if (severity === 'critical' || severity === 'high') {
         const io = req.app?.get ? req.app.get('io') : null;

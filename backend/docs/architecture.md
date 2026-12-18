@@ -1,6 +1,6 @@
 # Backend architecture
 
-Calmify currently deploys as one Node.js process. `server.js` connects the HTTP application, Socket.IO gateway, and MongoDB lifecycle. The frontend still uses the existing `/api/*` routes and Socket.IO events.
+Calmify supports a single Node.js process and a split deployment behind an API gateway. `server.js` starts the HTTP routes, MongoDB lifecycle, and optional Socket.IO server for each process role. Both deployments expose the existing `/api/*` routes and Socket.IO events.
 
 | Module | Responsibility |
 | --- | --- |
@@ -10,6 +10,8 @@ Calmify currently deploys as one Node.js process. `server.js` connects the HTTP 
 | `infrastructure/repositories/` | MongoDB adapters for identity, messaging, care, and safety |
 | `packages/identity/` | Registration, login, anonymous accounts, and token refresh |
 | `packages/messaging/` | Message HTTP routes, Socket.IO handshake, and realtime events |
+| `services/crisisNotifications.js` | Crisis notification workflow and delivery payloads |
+| `workers/notificationWorker.js` | Durable notification delivery and retries |
 
 The HTTP route map records the boundaries for care, messaging, safety, assistant, and administration. Their existing handlers and models are still shared. MongoDB collection names and document formats carry forward from Milestone A.
 
@@ -33,4 +35,5 @@ Workspace repositories exchange plain JSON data with string IDs and ISO timestam
 | Crisis alerts and crisis analysis | Safety | Messaging passes a message ID for analysis and submits user reports through the host adapter. Safety requests message flag updates through the messaging repository. |
 | AI conversation state | Assistant | Messaging supplies serializable context and persists the generated reply through the message repository. |
 
-This table defines the service write boundaries. MongoDB still runs with shared collections and credentials. Care and safety operations have dedicated adapters and interfaces in the host. Legacy routes and background workflows also call the owning repositories for session, message, and alert writes. Some legacy callers still pass hydrated records within the host to preserve model hooks and response formatting. Separate deployment will require migrating those callers to commands with serializable inputs and applying separate database permissions. Existing cross-collection workflows can still partially succeed because this migration does not introduce distributed transactions.
+
+Legacy care and safety writes now use IDs and serializable command inputs. Their repositories still use Mongoose internally. See [service deployment](service-deployment.md) for the split process layout, how to run it, and the remaining database and transport boundaries.

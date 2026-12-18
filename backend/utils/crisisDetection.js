@@ -1,7 +1,8 @@
 const { care } = require('../infrastructure/repositories/care');
 const { messaging } = require('../infrastructure/repositories/messaging');
 const { safety } = require('../infrastructure/repositories/safety');
-const { CrisisAlert, User, Session } = require('../models');
+const { notifyCounselors, sendEmergencyNotifications } = require('../services/crisisNotifications');
+const { CrisisAlert, Session } = require('../models');
 
 // Crisis keywords with confidence weights
 const CRISIS_KEYWORDS = {
@@ -196,25 +197,6 @@ const analyzeMessageForCrisis = (messageText) => {
 };
 
 // Mask user PII when anonymous mode is enabled
-const maskUserForNotification = (user) => {
-  if (!user) return null;
-  if (typeof user !== 'object' || !user._id) {
-    return user;
-  }
-  if (user.preferences?.anonymousMode) {
-    return {
-      _id: user._id,
-      anonymousId: user.anonymousId || `anon_${user._id}`,
-      preferences: { anonymousMode: true }
-    };
-  }
-  return {
-    _id: user._id,
-    username: user.username,
-    anonymousId: user.anonymousId
-  };
-};
-
 // Create crisis alert
 const createCrisisAlert = async (messageId, userId, sessionId, analysis) => {
   try {
@@ -229,111 +211,11 @@ const createCrisisAlert = async (messageId, userId, sessionId, analysis) => {
         confidence: analysis.confidence
       }
     });
-    
-    // Populate user data for notification
-    await alert.populate('user', 'username email profile preferences anonymousId');
-    
+
     return alert;
   } catch (error) {
     console.error('Error creating crisis alert:', error.message);
     throw error;
-  }
-};
-
-// Notify available counselors
-const notifyCounselors = async (alert, io = null) => {
-  try {
-    const availableCounselors = await User.find({
-      role: { $in: ['counselor', 'admin'] },
-      isActive: true,
-      isOnline: true
-    }).select('_id role');
-
-    console.log(`Notifying ${availableCounselors.length} available counselors about crisis alert ${alert._id}`);
-
-    if (io && typeof io.to === 'function') {
-      const safeAlertPayload = {
-        alert: {
-          _id: alert._id,
-          severity: alert.severity,
-          type: alert.type,
-          user: maskUserForNotification(alert.user),
-          session: alert.session || null,
-          confidence: alert.triggerContent?.confidence,
-          createdAt: alert.createdAt
-        },
-        timestamp: new Date()
-      };
-
-      for (const counselor of availableCounselors) {
-        io.to(`user_${counselor._id}`).emit('crisis-alert', safeAlertPayload);
-      }
-    }
-
-    // Store notification metadata
-    alert.metadata = alert.metadata || {};
-    alert.metadata.counselorNotificationAttempts = io ? availableCounselors.length : 0;
-    if (typeof alert.save === 'function') {
-      await safety.saveAlert(alert);
-    }
-  } catch (error) {
-    console.error('Error notifying counselors:', error.message);
-  }
-};
-
-// Send emergency notifications
-const sendEmergencyNotifications = async (alert, io = null) => {
-  try {
-    if (!alert) return;
-
-    const userId = alert.user?._id || alert.user;
-    const sessionId = alert.session?._id || alert.session;
-
-    // Log redacted metadata only (no raw keywords or usernames)
-    console.log('🚨 CRISIS ALERT TRIGGERED:', {
-      alertId: alert._id,
-      userId,
-      severity: alert.severity,
-      confidence: alert.triggerContent?.confidence || 0,
-      keywordCount: alert.triggerContent?.keywords?.length || 0,
-      timestamp: new Date()
-    });
-
-    // Create a canonical system message in the session if linked to a session
-    if (sessionId && userId) {
-      await messaging.createMessage({
-        sessionId,
-        senderId: userId,
-        message: 'Crisis alert triggered. A counselor has been automatically notified and will reach out soon. If this is an immediate emergency, please contact emergency services at 911 or the crisis hotline at 988.',
-        senderRole: 'system',
-        messageType: 'system',
-        metadata: {
-          urgencyLevel: 'critical'
-        }
-      });
-    }
-
-    // Notify all available counselors
-    await notifyCounselors(alert, io);
-
-    // Broadcast real-time alert to crisis_responders room if io is provided
-    if (io && typeof io.to === 'function') {
-      io.to('crisis_responders').emit('crisis-alert', {
-        alert: {
-          _id: alert._id,
-          severity: alert.severity,
-          type: alert.type,
-          user: maskUserForNotification(alert.user),
-          session: sessionId || null,
-          confidence: alert.triggerContent?.confidence,
-          createdAt: alert.createdAt
-        },
-        urgency: alert.severity === 'critical' ? 'immediate' : 'high',
-        timestamp: new Date()
-      });
-    }
-  } catch (error) {
-    console.error('Error sending emergency notifications:', error.message);
   }
 };
 
@@ -366,8 +248,7 @@ const createCriticalCounselorRequest = async (alert) => {
       
       // If existing session is not critical, escalate it
       if (existingSession.severity !== 'critical') {
-        await care.escalateLoadedSession(existingSession, 'critical', 'Automatic crisis escalation triggered');
-        console.log(`✅ Escalated existing session ${existingSession._id} to critical`);
+        return await care.escalateSession(String(existingSession._id), 'critical', 'Automatic crisis escalation triggered');
       }
       
       return existingSession;
@@ -389,17 +270,15 @@ const createCriticalCounselorRequest = async (alert) => {
         emergencyContacted: false
       }
     });
-    await crisisSession.populate('patientId', 'username profile anonymousId preferences');
 
     console.log(`🚨 Created CRITICAL counselor session ${crisisSession._id} for user ${userId}`);
     
-    // Update the crisis alert with session reference
-    alert.metadata = alert.metadata || {};
-    alert.metadata.counselorSessionCreated = true;
-    alert.metadata.counselorSessionId = crisisSession._id;
-    alert.metadata.crisisConfidence = confidence;
-    alert.metadata.triggerKeywordsCount = keywords.length;
-    await safety.saveAlert(alert);
+    await safety.patchAlert(String(alert._id), {
+      'metadata.counselorSessionCreated': true,
+      'metadata.counselorSessionId': String(crisisSession._id),
+      'metadata.crisisConfidence': confidence,
+      'metadata.triggerKeywordsCount': keywords.length
+    });
 
     return crisisSession;
   } catch (error) {
@@ -446,11 +325,12 @@ const processMessageForCrisis = async (message) => {
       );
 
       // Send notifications for high severity alerts
+      let notificationQueued = false;
       if (analysis.severity === 'critical' || analysis.severity === 'high') {
-        await sendEmergencyNotifications(alert);
+        notificationQueued = (await sendEmergencyNotifications(alert)) === true;
       }
 
-      return { alert, analysis };
+      return { alert, analysis, notificationQueued };
     }
 
     return { alert: null, analysis };

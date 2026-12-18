@@ -1,32 +1,50 @@
 const { CrisisAlert, Message } = require('../../models');
 const { snapshot } = require('./snapshot');
+const participantFields = 'username profile anonymousId role preferences';
 
 const safety = {
-  createAlert(input) {
-    return CrisisAlert.create(input);
+  async createAlert(input) {
+    const alert = await CrisisAlert.create(input);
+    return snapshot(await alert.populate('user', 'username email profile preferences anonymousId'));
   },
-  saveAlert(alert) {
-    return alert.save();
+  async resolveAlert({ id, actorId, action, notes, followUpRequired, followUpDate }) {
+    const alert = await CrisisAlert.findById(id).orFail();
+    await alert.resolve(actorId, action, notes, {
+      followUpRequired,
+      followUpDate: followUpDate ? new Date(followUpDate) : null
+    });
+    return snapshot(await alert.populate('user', 'username email profile preferences anonymousId'));
   },
-  resolveAlert(alert, ...details) {
-    return alert.resolve(...details);
+  async escalateAlert({ id, severity, reason, actorId, actorName }) {
+    const alert = await CrisisAlert.findById(id).orFail();
+    await alert.escalate(severity, reason, actorId);
+    if (reason) {
+      const line = `Escalated by ${actorName}: ${reason}`;
+      const notes = alert.response?.notes;
+      alert.set('response.notes', (notes ? `${notes}\n${line}` : line).slice(0, 1000));
+      await alert.save();
+    }
+    return snapshot(await alert.populate('user', 'username email profile preferences anonymousId'));
   },
-  escalateAlert(alert, severity, reason, actorId) {
-    return alert.escalate(severity, reason, actorId);
+  async patchAlert(id, fields) {
+    const alert = await CrisisAlert.findById(id).orFail();
+    alert.set(fields);
+    await alert.save();
+    return snapshot(alert);
   },
-  acknowledgePendingAlert(id, actorId) {
-    return CrisisAlert.findOneAndUpdate(
+  async acknowledgePendingAlert(id, actorId) {
+    return snapshot(await CrisisAlert.findOneAndUpdate(
       { _id: id, status: 'pending' },
       { $set: { status: 'acknowledged', assignedTo: actorId } },
       { new: true }
-    ).populate('user', 'username email profile preferences anonymousId');
+    ).populate('user', 'username email profile preferences anonymousId'));
   },
-  claimAlert(id, counselorId) {
-    return CrisisAlert.findOneAndUpdate(
+  async claimAlert(id, counselorId) {
+    return snapshot(await CrisisAlert.findOneAndUpdate(
       { _id: id, status: { $in: ['pending', 'acknowledged'] }, assignedTo: null },
       { $set: { status: 'acknowledged', assignedTo: counselorId } },
       { new: true }
-    );
+    ));
   },
   updateAlert(id, update, options) {
     return CrisisAlert.findByIdAndUpdate(id, update, options);
@@ -37,7 +55,13 @@ const safety = {
       triggerContent: { text },
       metadata: { userLocation: location, socketTriggered: true }
     });
-    return snapshot(await alert.populate('user', participantFields));
+    const record = snapshot(await alert.populate('user', participantFields));
+    const notificationQueued = process.env.CRISIS_NOTIFICATION_OUTBOX_ENABLED === 'true';
+    if (notificationQueued) {
+      const { sendEmergencyNotifications } = require('../../services/crisisNotifications');
+      await sendEmergencyNotifications(record, null, { skipSystemMessage: true, throwOnError: true });
+    }
+    return { ...record, notificationQueued };
   },
   async processStoredMessageForCrisis(id) {
     const { processMessageForCrisis } = require('../../utils/crisisDetection');

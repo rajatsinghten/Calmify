@@ -103,9 +103,10 @@ export interface CarePort {
 export interface SafetyPort {
   createCrisisAlert(input: {
     user: string; session?: string | null; severity: string; text: string; location: object;
-  }): Promise<{ _id: string; severity: string; type: string; user: Participant | null; createdAt: string }>;
+  }): Promise<{ _id: string; severity: string; type: string; user: Participant | null; createdAt: string; notificationQueued: boolean }>;
   processStoredMessageForCrisis(messageId: string): Promise<{
     alert: { _id: string; severity: string; user: Participant | null } | null;
     analysis: { confidence: number; isCrisis: boolean };
+    notificationQueued?: boolean;
   }>;
 }

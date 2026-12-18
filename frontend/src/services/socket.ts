@@ -45,6 +45,7 @@ interface SocketCallbacks {
 class SocketService {
   private socket: Socket | null = null;
   private callbacks: SocketCallbacks = {};
+  private seenCrisisDeliveries = new Set<string>();
   private reconnectAttempts = 0;
   private maxReconnectAttempts = 5;
   private reconnectDelay = 1000;
@@ -366,7 +367,15 @@ class SocketService {
 
     // Crisis Events
     this.socket.on('crisis-alert', (data) => {
-      console.log('🚨 Crisis alert received:', data);
+      const deliveryId = data?.deliveryId;
+      if (typeof deliveryId === 'string') {
+        if (this.seenCrisisDeliveries.has(deliveryId)) return;
+        if (this.seenCrisisDeliveries.size >= 256) {
+          const oldest = this.seenCrisisDeliveries.values().next().value;
+          if (oldest !== undefined) this.seenCrisisDeliveries.delete(oldest);
+        }
+        this.seenCrisisDeliveries.add(deliveryId);
+      }
       this.callbacks.onCrisisAlert?.(data);
     });
 

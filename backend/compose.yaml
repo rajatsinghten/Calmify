@@ -1,0 +1,67 @@
+x-backend: &backend
+  build: .
+  env_file: .env
+  depends_on:
+    - mongo
+    - redis
+  restart: unless-stopped
+
+x-env: &environment
+  NODE_ENV: production
+  MONGODB_URI: ${COMPOSE_MONGODB_URI:-mongodb://mongo:27017/calmify}
+  REDIS_URL: redis://redis:6379
+  CRISIS_NOTIFICATION_OUTBOX_ENABLED: "true"
+  PORT: 5001
+  TRUST_PROXY_HOPS: 1
+
+services:
+  gateway:
+    <<: *backend
+    environment:
+      <<: *environment
+      BACKEND_SERVICE: all
+      TRUST_PROXY_HOPS: 0
+      IDENTITY_SERVICE_URL: http://identity:5001
+      MESSAGING_SERVICE_URL: http://messaging:5001
+      SAFETY_SERVICE_URL: http://safety:5001
+      ASSISTANT_SERVICE_URL: http://assistant:5001
+    ports:
+      - "127.0.0.1:5001:5001"
+  identity:
+    <<: *backend
+    environment:
+      <<: *environment
+      BACKEND_SERVICE: identity
+  messaging:
+    <<: *backend
+    environment:
+      <<: *environment
+      BACKEND_SERVICE: messaging
+      ASSISTANT_REALTIME_URL: ${ASSISTANT_REALTIME_URL:-}
+  safety:
+    <<: *backend
+    environment:
+      <<: *environment
+      BACKEND_SERVICE: safety
+  assistant:
+    <<: *backend
+    environment:
+      <<: *environment
+      BACKEND_SERVICE: assistant
+  notification:
+    <<: *backend
+    command: ["node", "workers/notificationWorker.js"]
+    environment:
+      <<: *environment
+  mongo:
+    image: mongo:8
+    volumes:
+      - mongo-data:/data/db
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    volumes:
+      - redis-data:/data
+volumes:
+  mongo-data:
+  redis-data:

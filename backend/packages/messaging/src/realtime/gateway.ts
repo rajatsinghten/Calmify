@@ -269,7 +269,7 @@ export function attachRealtimeGateway(
           const crisisResult = await safety.processStoredMessageForCrisis(newMessage._id);
           crisisDetected = crisisResult.analysis.isCrisis;
 
-          if (crisisResult.alert) {
+          if (crisisResult.alert && !crisisResult.notificationQueued) {
             io.to('crisis_responders').emit('crisis-alert', {
               alert: {
                 _id: crisisResult.alert._id,
@@ -594,7 +594,7 @@ export function attachRealtimeGateway(
           location: location && typeof location === 'object' ? location : {}
         });
 
-        io.to('crisis_responders').emit('crisis-alert', {
+        if (!alert.notificationQueued) io.to('crisis_responders').emit('crisis-alert', {
           alert: {
             _id: alert._id,
             severity: alert.severity,
@@ -610,7 +610,7 @@ export function attachRealtimeGateway(
 
         client.emit('crisis-alert-sent', {
           alertId: alert._id,
-          message: 'Crisis alert sent to all available responders',
+          message: alert.notificationQueued ? 'Crisis alert queued for responders' : 'Crisis alert sent to all available responders',
           emergencyContacts: {
             crisis: '988',
             emergency: '911',

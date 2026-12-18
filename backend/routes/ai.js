@@ -3,6 +3,7 @@ const { safety } = require('../infrastructure/repositories/safety');
 const express = require('express');
 const mongoose = require('mongoose');
 const rateLimit = require('express-rate-limit');
+const { createRateLimitStore } = require('../infrastructure/rate-limit-store');
 const OpenAI = require('openai');
 const { auth } = require('../utils');
 const { AIChat } = require('../models');
@@ -15,6 +16,9 @@ const router = express.Router();
 const aiChatLimiter = rateLimit({
   windowMs: 60 * 1000, // 1 minute
   max: 20,
+  // This is a per-user assistant policy. Its namespace is deliberately
+  // separate from the gateway's broad /api limiter.
+  store: createRateLimitStore(`${process.env.BACKEND_SERVICE || 'ai-orchestration'}:chat-per-user`),
   keyGenerator: (req) => req.user?.id?.toString() || req.ip,
   standardHeaders: true,
   legacyHeaders: false,
@@ -154,10 +158,11 @@ router.post('/chat',
             crisisAnalysis
           );
 
+          await safety.patchAlert(String(alert._id), {
+            type: 'ai-detection',
+            'metadata.aiChatId': String(chat._id)
+          });
           alert.type = 'ai-detection';
-          alert.metadata = alert.metadata || {};
-          alert.metadata.aiChatId = chat._id;
-          await safety.saveAlert(alert);
 
           if (typeof crisisDetection.sendEmergencyNotifications === 'function') {
             await crisisDetection.sendEmergencyNotifications(alert, req.app.get('io'));
