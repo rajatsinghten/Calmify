@@ -26,3 +26,10 @@ never in source control.
 `MONGODB_URI` must begin with `mongodb://` or `mongodb+srv://`. Production also
 requires it to be explicitly configured. Logs intentionally contain request
 metadata only—no query strings, headers, bodies, tokens, or user content.
+
+For Atlas on Render, set `MONGODB_URI` on the backend service with the `calmify`
+database in the URI path. Allow the backend service's outbound IP ranges in the
+Atlas project network access list. A successful Atlas MCP request verifies Atlas
+account access, and only the backend readiness endpoint verifies connectivity
+from the deployed process. If startup fails, check `mongodb.connection.retry`
+for the failure category and retry interval.
