@@ -141,6 +141,10 @@ function createApp({
   app.use((error, req, res, next) => {
     logger.error('http.request.failed', errorFields(error, req));
 
+    if (error.code === 'CORS_NOT_ALLOWED') {
+      return res.status(403).json({ error: 'Not allowed by CORS' });
+    }
+
     res.status(error.status || 500).json({
       error: process.env.NODE_ENV === 'production'
         ? 'Internal server error'

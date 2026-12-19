@@ -1,42 +1,55 @@
-// Define allowed origins
-const allowedOrigins = [
-  "http://localhost:3000",
-  "http://localhost:8080",
-  "http://localhost:8081",
-  "http://localhost:5173",
-  "http://127.0.0.1:3000",
-  "http://127.0.0.1:8080",
-  "http://127.0.0.1:8081",
-  "http://127.0.0.1:5173"
+const { logger } = require('./logger');
+
+const defaultAllowedOrigins = [
+  'https://calmify-tau.vercel.app',
+  'http://localhost:3000',
+  'http://localhost:8080',
+  'http://localhost:8081',
+  'http://localhost:5173',
+  'http://127.0.0.1:3000',
+  'http://127.0.0.1:8080',
+  'http://127.0.0.1:8081',
+  'http://127.0.0.1:5173'
 ];
 
-// Add origins from environment variable if set (never allow wildcard '*' with credentials)
-if (process.env.ALLOWED_ORIGINS) {
-  const envOrigins = process.env.ALLOWED_ORIGINS.split(',')
-    .map(origin => origin.trim())
-    .filter(origin => origin && origin !== '*');
-  allowedOrigins.push(...envOrigins);
-}
+const normalizeOrigin = (origin) => origin.trim().replace(/\/+$/, '');
 
-if (process.env.SOCKET_ORIGIN) {
-  const envOrigins = process.env.SOCKET_ORIGIN.split(',')
-    .map(origin => origin.trim())
+const parseEnvOrigins = (value) => {
+  if (!value) return [];
+  return value.split(',')
+    .map(normalizeOrigin)
     .filter(origin => origin && origin !== '*');
-  allowedOrigins.push(...envOrigins);
-}
+};
+
+const getAllowedOrigins = () => {
+  const allowedOrigins = new Set(defaultAllowedOrigins);
+  // Add origins from environment variables (never allow wildcard '*' with credentials)
+  for (const origin of parseEnvOrigins(process.env.ALLOWED_ORIGINS)) {
+    allowedOrigins.add(origin);
+  }
+  for (const origin of parseEnvOrigins(process.env.SOCKET_ORIGIN)) {
+    allowedOrigins.add(origin);
+  }
+  return allowedOrigins;
+};
 
 const corsOriginValidator = (origin, callback) => {
   if (!origin) return callback(null, true);
-  if (allowedOrigins.includes(origin)) {
+  const normalizedOrigin = normalizeOrigin(origin);
+  if (getAllowedOrigins().has(normalizedOrigin)) {
     return callback(null, true);
   }
   if (
     ['development', 'test'].includes(process.env.NODE_ENV) &&
-    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)
+    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(normalizedOrigin)
   ) {
     return callback(null, true);
   }
-  return callback(new Error('Not allowed by CORS'));
+  logger.warn('cors.origin.rejected', { origin: normalizedOrigin });
+  const error = new Error('Not allowed by CORS');
+  error.status = 403;
+  error.code = 'CORS_NOT_ALLOWED';
+  return callback(error);
 };
 
-module.exports = { corsOriginValidator };
+module.exports = { corsOriginValidator, getAllowedOrigins, normalizeOrigin };
