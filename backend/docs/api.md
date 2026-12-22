@@ -19,6 +19,7 @@ The API is organized by domain and remains accessible through both prefixes:
 | Safety | `/api/crisis/*`, `/api/urgent/*` and their `/api/v1` aliases |
 | Messaging | `/api/messages/*`, `/api/v1/messages/*` |
 | AI assistant | `/api/ai/*`, `/api/chatbot/*` and their `/api/v1` aliases |
+| Knowledge membership and review | `/api/knowledge/*`, `/api/v1/knowledge/*` |
 | Health | `/api/health`, `/api/v1/health`; process liveness remains `/health` |
 
 New breaking changes must be introduced under a new major version prefix. Do

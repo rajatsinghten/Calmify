@@ -7,6 +7,7 @@ function createServiceProxy(env) {
     ['/api/crisis', env.SAFETY_SERVICE_URL],
     ['/api/urgent', env.SAFETY_SERVICE_URL],
     ['/api/ai', env.ASSISTANT_SERVICE_URL],
+    ['/api/knowledge', env.ASSISTANT_SERVICE_URL],
     ['/api/chatbot', env.ASSISTANT_SERVICE_URL],
     ['/socket.io', env.MESSAGING_SERVICE_URL]
   ].filter(([, target]) => target).map(([prefix, target]) => {

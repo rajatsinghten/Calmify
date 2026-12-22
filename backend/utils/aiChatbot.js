@@ -462,12 +462,11 @@ class AIChatbot {
       conversation.addMessage(messageText, true);
 
       const intent = conversation.detectIntent(messageText);
-      const tenantId = session?.tenantId || safeUser?.tenantId || 'global';
+      // Care sessions do not yet carry verified knowledge membership.
       const ragEnabled = Boolean(groqClient) && intent.intent !== 'crisis' && process.env.RAG_ENABLED !== 'false';
       const ragResult = ragEnabled
         ? await ragService.retrieveContext({
             query: messageText,
-            tenantId,
             topK: 3
           })
         : { chunks: [], citations: [], contextBlock: '', degraded: false };

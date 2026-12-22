@@ -2,6 +2,7 @@ const mongoose = require('mongoose');
 
 const citationSchema = new mongoose.Schema({
   documentId: String,
+  tenantId: String,
   title: String,
   source: String,
   version: String,
@@ -32,6 +33,7 @@ const aiChatMessageSchema = new mongoose.Schema({
 });
 
 const aiChatSchema = new mongoose.Schema({
+  tenantId: { type: String, default: 'global', immutable: true },
   userId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',
@@ -134,26 +136,31 @@ aiChatSchema.methods.markInactive = function() {
   return this.save();
 };
 
+// Chats saved before tenant support belong to the global scope.
+aiChatSchema.statics.scope = function(userId, tenantId = 'global') {
+  return { userId, tenantId: tenantId === 'global' ? { $in: ['global', null] } : tenantId };
+};
+
 // Static method to get user's chat history (closed/inactive chats)
-aiChatSchema.statics.getUserChatHistory = function(userId, limit = 20) {
+aiChatSchema.statics.getUserChatHistory = function(userId, limit = 20, tenantId = 'global') {
   const safeLimit = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
-  return this.find({ userId, isActive: false })
+  return this.find({ ...this.scope(userId, tenantId), isActive: false })
     .sort({ lastMessageAt: -1 })
     .limit(safeLimit)
     .select('title lastMessageAt messageCount crisisDetected createdAt');
 };
 
 // Static method to get active chat for user
-aiChatSchema.statics.getActiveChat = function(userId) {
-  return this.findOne({ userId, isActive: true })
+aiChatSchema.statics.getActiveChat = function(userId, tenantId = 'global') {
+  return this.findOne({ ...this.scope(userId, tenantId), isActive: true })
     .sort({ lastMessageAt: -1 })
     .select('_id title lastMessageAt messageCount crisisDetected createdAt messages');
 };
 
 // Static method to create new chat, marking prior active chats inactive
-aiChatSchema.statics.createNewChat = async function(userId, title = 'New Chat') {
+aiChatSchema.statics.createNewChat = async function(userId, title = 'New Chat', tenantId = 'global') {
   await this.updateMany(
-    { userId, isActive: true },
+    { ...this.scope(userId, tenantId), isActive: true },
     { $set: { isActive: false } }
   );
 
@@ -163,6 +170,7 @@ aiChatSchema.statics.createNewChat = async function(userId, title = 'New Chat') 
 
   return this.create({
     userId,
+    tenantId,
     title: sanitizedTitle,
     messages: [],
     isActive: true,

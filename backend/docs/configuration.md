@@ -39,7 +39,7 @@ for the failure category and retry interval.
 Run `npm run seed:knowledge` from `backend/` with `MONGODB_URI` pointing to the
 target database. The command adds missing starter records to
 `knowledge_documents` and preserves existing records, including revoked approvals.
-The HTTP Assistant uses the global corpus. Its chat response includes the sources
+The HTTP Assistant defaults to the global corpus and supports explicit tenant selection for verified members. Its chat response includes the sources
 supplied to the model and indicates when a retrieval error degraded the response.
 Retrieval uses the MongoDB text index on `title`, `content`, and `tags` to
 shortlist up to 24 approved documents before ranking individual chunks. Run the
@@ -94,3 +94,65 @@ version for replacements. Revoking a version removes its eligibility for future
 retrieval. Historical chat citations still identify the version originally used.
 Atlas indexes changes asynchronously. The query rechecks current approval and
 scope against the database before passing a result to the model.
+
+### Authenticated reviewers and tenant access
+
+Use the existing account access token on `/api/v1/knowledge/*` (or the
+legacy `/api/knowledge/*` alias). An application administrator assigns or
+revokes access using `PUT /api/v1/knowledge/:tenantId/members/:userId` with
+`{"role":"member|author|reviewer","active":true|false}`. Use one of the three
+role names and a JSON boolean. The endpoint records the administrator's
+account ID. Anonymous accounts cannot receive grants.
+
+| Operation | Required access in the target scope |
+| --- | --- |
+| List drafts or read a specific draft | Author or reviewer |
+| Submit a draft | Author or reviewer |
+| Publish or revoke a document version | Reviewer |
+| Grant or revoke access | Application administrator |
+
+Use `GET /knowledge/:tenantId/drafts` or
+`GET /knowledge/:tenantId/drafts/:documentId/:version` to review material.
+Submit with `POST /knowledge/:tenantId/drafts`. Publish with
+`POST /knowledge/:tenantId/drafts/:documentId/:version/publish`. Include
+`previousVersion` when replacing an existing published version. Revoke
+with `POST /knowledge/:tenantId/documents/:documentId/:version/revoke`.
+These paths are relative to the API prefix. The server records the authenticated
+account ID and checks that a different account submitted the draft. An admin
+still needs an explicit reviewer grant to publish. The database-operator CLI
+remains a privileged workflow for operators with direct database access.
+
+For HTTP Assistant routes, send `X-Knowledge-Tenant` with an explicitly
+granted tenant ID. Every request verifies the current grant. Conversation
+creation, reading, history, and closing use the same scope, including for
+existing sessions after a grant is revoked. Requests without the header use
+the global corpus and legacy conversations. `GET /api/v1/knowledge/memberships`
+lists the caller's active private grants. The browser uses that list for the
+knowledge-space selector. It resets the visible conversation when switching
+spaces and returns to shared knowledge on `KNOWLEDGE_TENANT_ACCESS_DENIED`.
+The care-session realtime Assistant uses the global corpus. Administrators
+assign grants through the membership API.
+
+### Evaluate retrieval and monitor fallback
+
+Run against a database holding the starter corpus. The evaluator uses synthetic
+queries and reads existing documents. It reports hit rate, mean reciprocal
+rank, expected no-match cases, retrieval mode, and degraded fallback. It exits
+with status 1 on any failed case or when an Atlas run never uses Vector Search.
+
+```bash
+RAG_RETRIEVAL_MODE=lexical npm run knowledge:evaluate
+RAG_RETRIEVAL_MODE=atlas-vector npm run knowledge:evaluate
+```
+
+The Atlas run waits 22 seconds between cases by default and retries a throttled
+case once after 60 seconds. Override the interval with
+`RAG_EVALUATION_INTERVAL_MS`. The retrieval test suite runs the lexical baseline
+against disposable MongoDB without Atlas or Groq credentials.
+
+At `LOG_LEVEL=info`, use `assistant.rag.retrieval` to track latency, no-match
+rates, the share of results served by Atlas, and degraded outcomes. Filter by
+`fallbackReason=vector-rate-limited` to distinguish the embedding quota from
+other vector errors. `assistant.chat.generation` records response generation
+outcomes and source counts for HTTP chat. These events omit message text,
+retrieved excerpts, source URLs, and tenant IDs.

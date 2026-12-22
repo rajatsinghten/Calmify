@@ -44,6 +44,7 @@ const routeGroups = {
   },
   assistant: {
     ai: () => require('../routes/ai'),
+    knowledge: () => require('../routes/knowledge'),
     chatbot: () => require('../routes/chatbot')
   },
   administration: {

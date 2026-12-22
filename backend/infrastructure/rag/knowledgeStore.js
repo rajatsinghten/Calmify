@@ -216,7 +216,16 @@ async function searchApprovedChunks({
   }
 
   scored.sort((a, b) => b.score - a.score);
-  return scored.slice(0, Math.max(1, Math.min(topK, 10)));
+  const sources = new Set();
+  const distinct = [];
+  const repeated = [];
+  for (const chunk of scored) {
+    const key = `${chunk.tenantId}/${chunk.documentId}`;
+    if (sources.has(key)) repeated.push(chunk);
+    else distinct.push(chunk);
+    sources.add(key);
+  }
+  return distinct.concat(repeated).slice(0, Math.max(1, Math.min(topK, 10)));
 }
 
 module.exports = {

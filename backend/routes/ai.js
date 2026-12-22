@@ -1,3 +1,4 @@
+const { requireKnowledgeScope } = require('../infrastructure/rag/knowledgeMemberships');
 const { care } = require('../infrastructure/repositories/care');
 const { safety } = require('../infrastructure/repositories/safety');
 const express = require('express');
@@ -10,6 +11,7 @@ const { AIChat } = require('../models');
 const crisisDetection = require('../utils/crisisDetection');
 const { redactPII, validateAIOutput } = require('../utils/aiChatbot');
 const { ragService, withKnowledgeContext } = require('../services/ragService');
+const { logger } = require('../config/logger');
 
 const router = express.Router();
 
@@ -88,6 +90,7 @@ Remember: You're here to provide support, hope, and practical tools for mental w
 // Psychology expert chatbot endpoint
 router.post('/chat',
   auth.authenticateToken,
+  requireKnowledgeScope,
   aiChatLimiter,
   async (req, res) => {
     try {
@@ -121,17 +124,17 @@ router.post('/chat',
       // Find existing chat or create new one
       let chat;
       if (conversationId) {
-        chat = await AIChat.findById(conversationId);
-        if (!chat || chat.userId.toString() !== userId.toString()) {
+        chat = await AIChat.findOne({ _id: conversationId, ...AIChat.scope(userId, req.knowledgeTenant) });
+        if (!chat) {
           return res.status(404).json({
             success: false,
             error: 'Chat not found'
           });
         }
       } else {
-        chat = await AIChat.getActiveChat(userId);
+        chat = await AIChat.getActiveChat(userId, req.knowledgeTenant);
         if (!chat) {
-          chat = await AIChat.createNewChat(userId);
+          chat = await AIChat.createNewChat(userId, undefined, req.knowledgeTenant);
         }
       }
 
@@ -190,14 +193,15 @@ router.post('/chat',
       let citations = [];
       let ragDegraded = false;
       let retrievalMode;
+      const generationStartedAt = process.hrtime.bigint();
+      let generationOutcome = 'provider-disabled';
 
       // Try Groq AI first (redacting direct PII and validating output safety)
       if (groqClient) {
         try {
-          // Crisis handling takes precedence over knowledge retrieval. This
-          // route uses the global corpus until accounts have verified tenancy.
+          // Crisis handling takes precedence over knowledge retrieval.
           const knowledge = !crisisDetected && process.env.RAG_ENABLED !== 'false'
-            ? await ragService.retrieveContext({ query: trimmedMessage })
+            ? await ragService.retrieveContext({ query: trimmedMessage, tenantId: req.knowledgeTenant })
             : null;
           ragDegraded = knowledge?.degraded ?? false;
           const messages = [
@@ -230,16 +234,25 @@ router.post('/chat',
           });
 
           if (validated.safe) {
+            generationOutcome = 'generated';
             responseText = validated.text;
             isAIGenerated = true;
             citations = knowledge?.citations ?? [];
             if (citations.length) retrievalMode = knowledge.retrievalMode;
+          } else {
+            generationOutcome = 'output-rejected';
           }
-        } catch (aiError) {
-          console.error('Groq AI error:', aiError.message);
+        } catch {
+          generationOutcome = 'provider-error';
           responseText = null;
         }
       }
+
+      logger.info('assistant.chat.generation', {
+        requestId: req.requestId, outcome: generationOutcome, retrievalMode, ragDegraded,
+        durationMs: Number(process.hrtime.bigint() - generationStartedAt) / 1e6,
+        sourceCount: citations.length
+      });
 
       // Fallback to rule-based responses if AI fails or output fails safety check
       if (!responseText) {
@@ -335,12 +348,13 @@ const generateFallbackResponse = (message) => {
 // Get user's chat history
 router.get('/chats',
   auth.authenticateToken,
+  requireKnowledgeScope,
   async (req, res) => {
     try {
       const userId = req.user.id;
       const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
 
-      const chats = await AIChat.getUserChatHistory(userId, limit);
+      const chats = await AIChat.getUserChatHistory(userId, limit, req.knowledgeTenant);
 
       res.json({
         success: true,
@@ -359,6 +373,7 @@ router.get('/chats',
 // Create new chat
 router.post('/chats/new',
   auth.authenticateToken,
+  requireKnowledgeScope,
   async (req, res) => {
     try {
       const userId = req.user.id;
@@ -371,7 +386,7 @@ router.post('/chats/new',
         });
       }
 
-      const chat = await AIChat.createNewChat(userId, title);
+      const chat = await AIChat.createNewChat(userId, title, req.knowledgeTenant);
 
       res.json({
         success: true,
@@ -394,6 +409,7 @@ router.post('/chats/new',
 // Get specific chat with messages
 router.get('/chats/:chatId',
   auth.authenticateToken,
+  requireKnowledgeScope,
   async (req, res) => {
     try {
       const userId = req.user.id;
@@ -406,9 +422,9 @@ router.get('/chats/:chatId',
         });
       }
 
-      const chat = await AIChat.findById(chatId);
+      const chat = await AIChat.findOne({ _id: chatId, ...AIChat.scope(userId, req.knowledgeTenant) });
 
-      if (!chat || chat.userId.toString() !== userId.toString()) {
+      if (!chat) {
         return res.status(404).json({
           success: false,
           error: 'Chat not found'
@@ -439,11 +455,12 @@ router.get('/chats/:chatId',
 // Get active chat
 router.get('/chats/active/current',
   auth.authenticateToken,
+  requireKnowledgeScope,
   async (req, res) => {
     try {
       const userId = req.user.id;
 
-      const chat = await AIChat.getActiveChat(userId);
+      const chat = await AIChat.getActiveChat(userId, req.knowledgeTenant);
 
       res.json({
         success: true,
@@ -462,6 +479,7 @@ router.get('/chats/active/current',
 // Close chat session
 router.patch('/chats/:chatId/close',
   auth.authenticateToken,
+  requireKnowledgeScope,
   async (req, res) => {
     try {
       const userId = req.user.id;
@@ -474,9 +492,9 @@ router.patch('/chats/:chatId/close',
         });
       }
 
-      const chat = await AIChat.findById(chatId);
+      const chat = await AIChat.findOne({ _id: chatId, ...AIChat.scope(userId, req.knowledgeTenant) });
 
-      if (!chat || chat.userId.toString() !== userId.toString()) {
+      if (!chat) {
         return res.status(404).json({
           success: false,
           error: 'Chat not found'

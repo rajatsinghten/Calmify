@@ -12,9 +12,13 @@ const express = require('express');
 const { AIChat, User } = require('../models');
 const jwt = require('../utils/jwt');
 const KnowledgeDocument = require('../models/KnowledgeDocument');
+const { Membership } = require('../infrastructure/rag/knowledgeMemberships');
+const { evaluateRetrieval } = require('../data/retrievalEvaluation');
+const { logger } = require('../config/logger');
 
 const mockCompletion = jest.fn();
 jest.mock('openai', () => jest.fn(() => ({ chat: { completions: { create: mockCompletion } } })));
+jest.mock('../config/logger', () => ({ logger: { info: jest.fn(), warn: jest.fn() } }));
 
 const originalKey = process.env.GROQ_API_KEY;
 process.env.GROQ_API_KEY = 'test-key';
@@ -68,7 +72,7 @@ describe('Enterprise RAG Foundation', () => {
     expect(await KnowledgeDocument.countDocuments({ documentId: 'breathing-box', approved: false })).toBe(1);
   });
 
-  test('AI HTTP chat supplies Atlas-style retrieval to the model and persists its source references', async () => {
+  test('AI HTTP chat supplies scoped retrieval to the model and persists its source references', async () => {
     const savedKey = process.env.GROQ_API_KEY;
     process.env.GROQ_API_KEY = 'test-key';
     const app = express();
@@ -92,6 +96,50 @@ describe('Enterprise RAG Foundation', () => {
     expect(mockCompletion.mock.calls.at(-1)[0].messages[0].content).toContain('Box Breathing for Acute Stress');
     const chat = await AIChat.findById(res.body.data.conversationId).lean();
     expect(chat.messages.at(-1).citations).toEqual(res.body.data.citations);
+
+    await upsertKnowledgeDocument({
+      tenantId: 'org-alpha', documentId: 'private-guide', title: 'Quasarmarker',
+      source: 'https://example.test/guide', category: 'general', approved: true,
+      content: 'Quasarmarker synthetic reference text.', tags: ['quasarmarker']
+    });
+    await Membership.create({ tenantId: 'org-alpha', userId: user._id, role: 'member', active: true, changedBy: user._id });
+    mockCompletion.mockResolvedValueOnce({ choices: [{ message: { content: 'Here is a short reference response.' } }] });
+    const scoped = await request(app).post('/api/ai/chat')
+      .set('Authorization', `Bearer ${jwt.generateAccessToken(user)}`)
+      .set('X-Knowledge-Tenant', 'org-alpha').send({ message: 'quasarmarker' });
+    expect(scoped.status).toBe(200);
+    expect(scoped.body.data.citations.map(citation => citation.documentId)).toEqual(['private-guide']);
+    expect(scoped.body.data.conversationId).not.toBe(res.body.data.conversationId);
+    expect(mockCompletion.mock.calls.at(-1)[0].messages[0].content).toContain('Quasarmarker synthetic reference text');
+  });
+
+  test('starter retrieval meets the evaluation baseline among unrelated and inaccessible documents', async () => {
+    await seedStarterCorpus();
+    await KnowledgeDocument.insertMany(Array.from({ length: 72 }, (_, index) => ({
+      documentId: `evaluation-decoy-${index}`,
+      tenantId: index < 24 ? 'global' : 'private-space',
+      approved: index < 48,
+      title: index < 24 ? 'Synthetic equipment index' : 'Box breathing and sensory grounding',
+      source: 'https://example.test/decoy',
+      content: 'Synthetic catalog fixture.',
+      chunks: [{ chunkId: '0', text: 'Synthetic catalog fixture.' }]
+    })));
+    const report = await evaluateRetrieval(createRagService());
+    expect(report.results.filter(result => !result.passed)).toEqual([]);
+    expect(report.hitRate).toBe(1);
+    expect(report.meanReciprocalRank).toBeGreaterThanOrEqual(0.85);
+  });
+
+  test('sources with the same document ID in different scopes receive separate citations', async () => {
+    for (const tenantId of ['global', 'org-alpha']) {
+      await upsertKnowledgeDocument({
+        tenantId, documentId: 'shared-key', title: 'Quasarmarker',
+        source: 'https://example.test/' + tenantId, approved: true,
+        content: 'Quasarmarker example text.'
+      });
+    }
+    const result = await createRagService().retrieveContext({ query: 'quasarmarker', tenantId: 'org-alpha' });
+    expect(result.citations.map(source => source.tenantId).sort()).toEqual(['global', 'org-alpha']);
   });
 
   test('enforces strict tenant isolation and excludes unapproved documents', async () => {
@@ -227,13 +275,28 @@ describe('Enterprise RAG Foundation', () => {
     }
   });
 
-  test('assistant-client forwards optional tenantId and user _id in transport payload', () => {
+  test('logs only outcome metadata and uses lexical search when vector excerpts exceed the budget', async () => {
+    const chunk = { documentId: 'sample', title: 'Private title', source: 'https://example.test/private' };
+    const service = createRagService({ useAtlasVector: true, maxContextChars: 150, retriever: async ({ useAtlasVector }) => [
+      { ...chunk, text: useAtlasVector ? 'x'.repeat(500) : 'Example text' }
+    ] });
+    const result = await service.retrieveContext({ query: 'private query', tenantId: 'private-tenant' });
+    expect(result).toMatchObject({ retrievalMode: 'lexical', degraded: false });
+    expect(result.contextBlock.length).toBeLessThanOrEqual(150);
+    expect(logger.info).toHaveBeenLastCalledWith('assistant.rag.retrieval', {
+      requestedMode: 'atlas-vector', retrievalMode: 'lexical', outcome: 'matched',
+      fallbackReason: 'vector-context-budget', degraded: false, scope: 'tenant',
+      durationMs: expect.any(Number), sourceCount: 1, chunkCount: 1
+    });
+  });
+
+  test('assistant-client omits unverified tenantId and forwards user _id in transport payload', () => {
     const payload = toTransportRequest(
       { message: 'Need breathing help' },
       { _id: '507f1f77bcf86cd799439011', tenantId: 'org-alpha' },
       { _id: '507f1f77bcf86cd799439012', role: 'patient', anonymousId: false }
     );
-    expect(payload.session).toEqual({ _id: '507f1f77bcf86cd799439011', tenantId: 'org-alpha' });
+    expect(payload.session).toEqual({ _id: '507f1f77bcf86cd799439011' });
     expect(payload.user).toEqual({ _id: '507f1f77bcf86cd799439012', role: 'patient', anonymousId: false });
 
     const minimal = toTransportRequest(

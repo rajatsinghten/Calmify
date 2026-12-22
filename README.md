@@ -33,7 +33,7 @@ The AI Assistant uses **retrieval-augmented generation (RAG)** to supply curated
 3. The service fits the selected excerpts into a bounded context and sends them as reference material alongside the request to Groq.
 4. The HTTP chat endpoint returns the sources supplied to the model and saves them with the assistant message. Retrieval failures can fall back to generation without retrieved context. Provider failures can fall back to rule-based replies.
 
-The starter collection covers grounding, breathing, thought records, sleep habits, and crisis resources. The public HTTP Assistant searches the global corpus. The repository supports tenant-filtered lookups when a trusted caller supplies a tenant ID. The current default uses MongoDB text search to shortlist up to 24 approved documents, then ranks their chunks by keyword match. Atlas deployments can opt into semantic retrieval with the versioned Vector Search index and Voyage AI automated embeddings. Lexical retrieval remains available as a fallback.
+The starter collection covers grounding, breathing, thought records, sleep habits, and crisis resources. The HTTP Assistant defaults to the global corpus. Verified members can select a tenant through the API and keep their conversations in that scope. The current default uses MongoDB text search to shortlist up to 24 approved documents, then ranks their chunks by keyword match. Atlas deployments can opt into semantic retrieval with the versioned Vector Search index and Voyage AI automated embeddings. Lexical retrieval remains available as a fallback.
 
 ## Architecture
 
@@ -98,11 +98,13 @@ npm --prefix frontend run build
 
 The backend integration suite covers authentication, authorization, session and messaging workflows, crisis handling, service boundaries, and retrieval behavior using disposable MongoDB.
 
+Run the [retrieval evaluation](backend/docs/configuration.md#evaluate-retrieval-and-monitor-fallback) against a seeded database to compare lexical and Atlas retrieval on the starter corpus.
+
 ## Delivery status
 
 | Area | Current status |
 | --- | --- |
 | Modular backend | Domain routing, serializable contracts, repository ownership, shared configuration, and API versioning are implemented. Some legacy controllers still perform data access directly. |
 | Service extraction | Split processes, Redis coordination, and durable event retries are implemented. Some cross-service operations still use in-process adapters. Database separation, atomic alert and outbox writes, and end-recipient acknowledgment remain open. |
-| RAG foundation | Approved starter corpus, lexical and opt-in Atlas semantic retrieval, context budgeting, redaction, fallback, and HTTP citation persistence are implemented. A database-operator CLI stages drafts, records review, publishes versioned content, and revokes approval. Application-level tenant membership, authenticated reviewer identities, and larger-corpus retrieval evaluation remain open. |
+| RAG | Approved starter corpus, lexical and opt-in Atlas semantic retrieval, context budgeting, redaction, fallback, and HTTP citation persistence. The knowledge API enforces authenticated reviewer roles and tenant membership. The browser can switch between shared knowledge and granted spaces. A synthetic starter evaluation and structured retrieval and generation logs support verification and operations. |
 | Hosting | The demonstration frontend uses Vercel and the API uses Render with MongoDB Atlas. The repository also includes local Compose and Render Blueprint configuration. |

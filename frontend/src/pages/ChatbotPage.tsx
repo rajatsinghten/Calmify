@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { useAuth } from "../contexts/AuthContext";
 import { useNavigate } from "react-router-dom";
-import { apiService } from "../services/api";
+import { ApiError, apiService } from "../services/api";
 import { Layout } from "@/components/Layout";
 import { ChatHistorySkeleton } from "@/components/LoadingSkeletons";
 import { Button } from "@/components/ui/button";
@@ -31,6 +31,7 @@ import { format, formatDistance } from "date-fns";
 
 interface KnowledgeSource {
   documentId: string;
+  tenantId?: string;
   title: string;
   source: string;
 }
@@ -79,6 +80,43 @@ function SarahAvatar() {
 }
 
 export default function ChatbotPage() {
+  const { user } = useAuth();
+  return <ChatbotScopes key={user?._id ?? 'guest'} />;
+}
+
+function ChatbotScopes() {
+  const { isAuthenticated } = useAuth();
+  const [tenants, setTenants] = useState<string[]>([]);
+  const [tenantId, setTenantId] = useState('global');
+  const [notice, setNotice] = useState('');
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    let canceled = false;
+    apiService.getKnowledgeMemberships().then(({ memberships }) => {
+      if (!canceled) setTenants(memberships.map(({ tenantId }) => tenantId));
+    }).catch(() => {
+      if (!canceled) setNotice('Knowledge spaces could not be loaded.');
+    });
+    return () => { canceled = true; };
+  }, [isAuthenticated]);
+
+  return <ScopedChat key={tenantId} tenantId={tenantId} tenants={tenants} notice={notice}
+    onScopeChange={(nextTenant) => { setNotice(''); setTenantId(nextTenant); }}
+    onAccessLost={() => {
+      setTenants(current => current.filter(tenant => tenant !== tenantId));
+      setTenantId('global');
+      setNotice('Access to this knowledge space ended. Shared knowledge is now selected.');
+    }} />;
+}
+
+function ScopedChat({ tenantId, tenants, notice, onScopeChange, onAccessLost }: {
+  tenantId: string;
+  tenants: string[];
+  notice: string;
+  onScopeChange: (tenantId: string) => void;
+  onAccessLost: () => void;
+}) {
   const { user, isAuthenticated } = useAuth();
   const navigate = useNavigate();
   const [messages, setMessages] = useState<Message[]>([]);
@@ -98,6 +136,18 @@ export default function ChatbotPage() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const historyToggle = useRef<HTMLButtonElement>(null);
   const mobileHistoryClose = useRef<HTMLButtonElement>(null);
+  const mounted = useRef(false);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  function handleScopeError(error: unknown) {
+    if (tenantId === 'global' || !(error instanceof ApiError) || error.code !== 'KNOWLEDGE_TENANT_ACCESS_DENIED') return false;
+    if (mounted.current) onAccessLost();
+    return true;
+  }
 
   useEffect(() => {
     if (historyOpen && !window.matchMedia(desktopChatLayout).matches) {
@@ -130,7 +180,7 @@ export default function ChatbotPage() {
   const loadChatHistory = async () => {
     try {
       setLoadingHistory(true);
-      const response = await apiService.getChatHistory(20);
+      const response = await apiService.getChatHistory(20, tenantId);
       
       
       if (response.success && response.data) {
@@ -140,6 +190,7 @@ export default function ChatbotPage() {
         setPastSessions([]);
       }
     } catch (error) {
+      if (handleScopeError(error)) return;
       console.error('Failed to load chat history:', error);
       setPastSessions([]);
     } finally {
@@ -150,7 +201,7 @@ export default function ChatbotPage() {
   const loadActiveChat = async () => {
     try {
       setLoadingActiveChat(true);
-      const response = await apiService.getActiveChat();
+      const response = await apiService.getActiveChat(tenantId);
       
       
       if (response.success && response.data) {
@@ -173,10 +224,14 @@ export default function ChatbotPage() {
           initializeChat();
         }
       } else {
+        setActiveChat(null);
+        setConversationId(null);
+        setCrisisDetected(false);
         console.log('No active chat found, initializing new one');
         initializeChat();
       }
     } catch (error) {
+      if (handleScopeError(error)) return;
       console.error('Failed to load active chat:', error);
       initializeChat();
     } finally {
@@ -196,7 +251,7 @@ export default function ChatbotPage() {
   };
 
   const sendMessage = async () => {
-    if (!inputMessage.trim() || isTyping) return;
+    if (!inputMessage.trim() || isTyping || loading || loadingActiveChat || currentSessionId !== 'current') return;
 
     const userMessage: Message = {
       id: `user-${Date.now()}`,
@@ -211,7 +266,7 @@ export default function ChatbotPage() {
     setIsTyping(true);
 
     try {
-      const response = await apiService.sendChatMessage(messageText, conversationId);
+      const response = await apiService.sendChatMessage(messageText, conversationId ?? undefined, tenantId);
 
       if (response.success) {
         // Update conversation ID if this is the first message
@@ -246,6 +301,7 @@ export default function ChatbotPage() {
       }
 
     } catch (error) {
+      if (handleScopeError(error)) return;
       console.error('Failed to send message:', error);
       
       const errorMessage: Message = {
@@ -311,7 +367,7 @@ export default function ChatbotPage() {
       setLoading(true);
       console.log('Closing session:', activeChat._id); // Debug log
       
-      const response = await apiService.closeChat(activeChat._id);
+      const response = await apiService.closeChat(activeChat._id, tenantId);
       
       if (response.success) {
         // Reload chat history to include the now-closed chat
@@ -325,6 +381,7 @@ export default function ChatbotPage() {
         console.warn('Failed to close session:', response);
       }
     } catch (error) {
+      if (handleScopeError(error)) return;
       console.error('Failed to close session:', error);
     } finally {
       setLoading(false);
@@ -336,7 +393,7 @@ export default function ChatbotPage() {
       setLoading(true);
       setCurrentSessionId(sessionId);
       
-      const response = await apiService.getChat(sessionId);
+      const response = await apiService.getChat(sessionId, tenantId);
       
       if (response.success && response.data) {
         const chatData = response.data;
@@ -356,6 +413,7 @@ export default function ChatbotPage() {
         setConversationId(sessionId);
       }
     } catch (error) {
+      if (handleScopeError(error)) return;
       console.error('Failed to load past session:', error);
       // Fallback to current session
       setCurrentSessionId("current");
@@ -427,11 +485,7 @@ export default function ChatbotPage() {
                     onClick={() => {
                       closeHistoryOnMobile();
                       setCurrentSessionId("current");
-                      if (activeChat) {
-                        loadActiveChat();
-                      } else {
-                        initializeChat();
-                      }
+                      void loadActiveChat();
                     }}
                   >
                     <div className="flex items-start gap-2">
@@ -552,6 +606,22 @@ export default function ChatbotPage() {
             }
           />
 
+          {(tenants.length > 0 || notice) && (
+            <div className="shrink-0 space-y-2 border-b border-border bg-card/70 px-4 py-2 text-sm">
+              {tenants.length > 0 && (
+                <label className="flex min-w-0 flex-wrap items-center gap-2 text-muted-foreground">
+                  Knowledge space
+                  <select className="max-w-full rounded-xl border border-border bg-card px-3 py-1.5 text-foreground focus-visible:outline-primary"
+                    value={tenantId} onChange={event => onScopeChange(event.target.value)}>
+                    <option value="global">Shared knowledge</option>
+                    {tenants.map(tenant => <option key={tenant} value={tenant}>{tenant}</option>)}
+                  </select>
+                </label>
+              )}
+              {notice && <p role="status" className="text-muted-foreground">{notice}</p>}
+            </div>
+          )}
+
           {/* Crisis Alert */}
           {crisisDetected && (
             <div className="bg-destructive/10 border border-destructive/20 p-4 mx-4 mt-4 rounded-2xl flex-shrink-0">
@@ -613,7 +683,7 @@ export default function ChatbotPage() {
                               {message.citations?.map((citation) => {
                                 const href = sourceHref(citation.source);
                                 return (
-                                  <li key={citation.documentId} className="break-words">
+                                  <li key={`${citation.tenantId ?? 'global'}/${citation.documentId}`} className="break-words">
                                     {href ? <a href={href} target="_blank" rel="noopener noreferrer" className="text-primary underline underline-offset-2">{citation.title}</a> : citation.title}
                                   </li>
                                 );
@@ -695,7 +765,7 @@ export default function ChatbotPage() {
             onSend={sendMessage}
             onKeyPress={handleKeyPress}
             placeholder={currentSessionId === "current" ? "Share what's on your mind..." : "This is a past session (read-only)"}
-            disabled={isTyping || currentSessionId !== "current" || loadingActiveChat}
+            disabled={isTyping || loading || currentSessionId !== "current" || loadingActiveChat}
             isLoading={isTyping}
           
           />

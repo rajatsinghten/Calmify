@@ -103,7 +103,7 @@ interface SendMessageRequest {
 }
 
 export class ApiError extends Error {
-  constructor(message: string, public status: number, public retryAfter: string | null) {
+  constructor(message: string, public status: number, public retryAfter: string | null, public code?: string) {
     super(message);
   }
 }
@@ -122,7 +122,8 @@ class ApiService {
       throw new ApiError(
         data?.error || data?.message || `Request failed (${response.status})`,
         response.status,
-        response.headers.get('Retry-After')
+        response.headers.get('Retry-After'),
+        data?.code
       );
     }
     return data;
@@ -636,11 +637,22 @@ class ApiService {
   }
 
   // AI Chatbot APIs
-  async sendChatMessage(message: string, conversationId?: string): Promise<any> {
+  async getKnowledgeMemberships(): Promise<{ memberships: { tenantId: string; role: 'member' | 'author' | 'reviewer' }[] }> {
+    const response = await this.authenticatedFetch(`${API_BASE_URL}/knowledge/memberships`, {
+      headers: this.getAuthHeader(),
+    });
+    return this.handleResponse(response);
+  }
+
+  private getKnowledgeHeaders(tenantId: string) {
+    return { ...this.getAuthHeader(), ...(tenantId !== 'global' && { 'X-Knowledge-Tenant': tenantId }) };
+  }
+
+  async sendChatMessage(message: string, conversationId?: string, tenantId = 'global'): Promise<any> {
     const response = await this.authenticatedFetch(`${API_BASE_URL}/ai/chat`, {
       method: 'POST',
       headers: {
-        ...this.getAuthHeader(),
+        ...this.getKnowledgeHeaders(tenantId),
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
@@ -652,7 +664,7 @@ class ApiService {
     return this.handleResponse<any>(response);
   }
 
-  async getChatHistory(limit?: number): Promise<any> {
+  async getChatHistory(limit?: number, tenantId = 'global'): Promise<any> {
     const params = new URLSearchParams();
     if (limit) {
       params.append('limit', limit.toString());
@@ -660,17 +672,17 @@ class ApiService {
 
     const response = await this.authenticatedFetch(`${API_BASE_URL}/ai/chats?${params}`, {
       method: 'GET',
-      headers: this.getAuthHeader(),
+      headers: this.getKnowledgeHeaders(tenantId),
     });
 
     return this.handleResponse<any>(response);
   }
 
-  async createNewChat(title?: string): Promise<any> {
+  async createNewChat(title?: string, tenantId = 'global'): Promise<any> {
     const response = await this.authenticatedFetch(`${API_BASE_URL}/ai/chats/new`, {
       method: 'POST',
       headers: {
-        ...this.getAuthHeader(),
+        ...this.getKnowledgeHeaders(tenantId),
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
@@ -681,28 +693,28 @@ class ApiService {
     return this.handleResponse<any>(response);
   }
 
-  async getChat(chatId: string): Promise<any> {
+  async getChat(chatId: string, tenantId = 'global'): Promise<any> {
     const response = await this.authenticatedFetch(`${API_BASE_URL}/ai/chats/${chatId}`, {
       method: 'GET',
-      headers: this.getAuthHeader(),
+      headers: this.getKnowledgeHeaders(tenantId),
     });
 
     return this.handleResponse<any>(response);
   }
 
-  async getActiveChat(): Promise<any> {
+  async getActiveChat(tenantId = 'global'): Promise<any> {
     const response = await this.authenticatedFetch(`${API_BASE_URL}/ai/chats/active/current`, {
       method: 'GET',
-      headers: this.getAuthHeader(),
+      headers: this.getKnowledgeHeaders(tenantId),
     });
 
     return this.handleResponse<any>(response);
   }
 
-  async closeChat(chatId: string): Promise<any> {
+  async closeChat(chatId: string, tenantId = 'global'): Promise<any> {
     const response = await this.authenticatedFetch(`${API_BASE_URL}/ai/chats/${chatId}/close`, {
       method: 'PATCH',
-      headers: this.getAuthHeader(),
+      headers: this.getKnowledgeHeaders(tenantId),
     });
 
     return this.handleResponse<any>(response);

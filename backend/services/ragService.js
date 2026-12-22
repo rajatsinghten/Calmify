@@ -1,4 +1,5 @@
 const { searchApprovedChunks, normalizeTenantId, tokenize } = require('../infrastructure/rag/knowledgeStore');
+const { logger } = require('../config/logger');
 
 /**
  * Redact direct PII before retrieval queries or external embedding calls.
@@ -13,15 +14,18 @@ function redactQueryPII(text) {
 }
 
 const DEFAULT_MAX_CONTEXT_CHARS = 1600;
+const sourceKey = chunk => `${chunk.tenantId ?? 'global'}/${chunk.documentId}`;
 
 function formatCitations(chunks) {
   const seen = new Set();
   const citations = [];
   for (const chunk of chunks) {
-    if (seen.has(chunk.documentId)) continue;
-    seen.add(chunk.documentId);
+    const key = sourceKey(chunk);
+    if (seen.has(key)) continue;
+    seen.add(key);
     citations.push({
       documentId: chunk.documentId,
+      tenantId: chunk.tenantId ?? 'global',
       title: chunk.title,
       source: chunk.source,
       version: chunk.version,
@@ -35,15 +39,24 @@ function formatCitations(chunks) {
 function selectContextChunks(chunks, maxChars) {
   const selected = [];
   const lines = [];
+  const sources = new Set();
+  const repeated = [];
   let used = 0;
-  for (const chunk of chunks) {
+  function append(chunk) {
     const entry = JSON.stringify({ title: chunk.title, source: chunk.source, text: chunk.text });
     const entryLength = entry.length + (lines.length ? 1 : 0);
-    if (used + entryLength > maxChars) continue;
+    if (used + entryLength > maxChars) return false;
     selected.push(chunk);
     lines.push(entry);
     used += entryLength;
+    return true;
   }
+  for (const chunk of chunks) {
+    const key = sourceKey(chunk);
+    if (sources.has(key)) repeated.push(chunk);
+    else if (append(chunk)) sources.add(key);
+  }
+  for (const chunk of repeated) append(chunk);
   return { chunks: selected, contextBlock: lines.join('\n') };
 }
 
@@ -66,11 +79,28 @@ function createRagService({
       topK = 3,
       minScore = 0.25
     } = {}) {
+      const startedAt = process.hrtime.bigint();
       const redactedQuery = redactQueryPII(typeof query === 'string' ? query.trim() : '');
       const safeTenantId = normalizeTenantId(tenantId);
+      const requestedMode = useAtlasVector ? 'atlas-vector' : 'lexical';
+      let fallbackReason;
+      let degraded = false;
+
+      function finish(selected, retrievalMode, outcome) {
+        const citations = formatCitations(selected.chunks);
+        const fields = {
+          requestedMode, retrievalMode, outcome, fallbackReason, degraded,
+          scope: safeTenantId === 'global' ? 'global' : 'tenant',
+          durationMs: Number(process.hrtime.bigint() - startedAt) / 1e6,
+          chunkCount: selected.chunks.length, sourceCount: citations.length
+        };
+        if (degraded) logger.warn('assistant.rag.retrieval', fields);
+        else logger.info('assistant.rag.retrieval', fields);
+        return { ...selected, citations, redactedQuery, degraded, fallbackReason, ...(citations.length ? { retrievalMode } : {}) };
+      }
 
       if (!tokenize(redactedQuery).length) {
-        return { chunks: [], citations: [], contextBlock: '', redactedQuery, degraded: false };
+        return finish({ chunks: [], contextBlock: '' }, undefined, 'empty-query');
       }
 
       try {
@@ -87,39 +117,24 @@ function createRagService({
           minScore,
           queryEmbedding
         };
-        let chunks;
-        let degraded = false;
-        let retrievalMode = 'lexical';
         if (useAtlasVector) {
           try {
             const vectorQuery = redactedQuery.replace(/\[(?:EMAIL|PHONE|SSN|REDACTED_NUMBER)\]/g, ' ').replace(/\s+/g, ' ').trim();
-            chunks = await retriever({ ...request, query: vectorQuery, useAtlasVector: true });
-            if (chunks?.length) retrievalMode = 'atlas-vector';
+            const chunks = await retriever({ ...request, query: vectorQuery, useAtlasVector: true });
+            const selected = selectContextChunks(chunks ?? [], maxContextChars);
+            if (selected.chunks.length) return finish(selected, 'atlas-vector', 'matched');
+            fallbackReason = chunks?.length ? 'vector-context-budget' : 'vector-no-match';
           } catch (error) {
             degraded = true;
-            console.warn('Atlas vector retrieval failed; using lexical search:', error?.name || 'Error');
+            fallbackReason = /rate limit/i.test(error?.message) ? 'vector-rate-limited' : 'vector-unavailable';
           }
         }
-        if (!chunks?.length) chunks = await retriever(request);
-
+        const chunks = await retriever(request);
         const selected = selectContextChunks(Array.isArray(chunks) ? chunks : [], maxContextChars);
-
-        return {
-          ...selected,
-          citations: formatCitations(selected.chunks),
-          redactedQuery,
-          ...(selected.chunks.length ? { retrievalMode } : {}),
-          degraded
-        };
-      } catch (error) {
-        console.warn('RAG retrieval degraded; continuing without retrieved context:', error?.name || 'Error');
-        return {
-          chunks: [],
-          citations: [],
-          contextBlock: '',
-          redactedQuery,
-          degraded: true
-        };
+        return finish(selected, 'lexical', selected.chunks.length ? 'matched' : 'no-match');
+      } catch {
+        degraded = true;
+        return finish({ chunks: [], contextBlock: '' }, undefined, 'error');
       }
     }
   });
