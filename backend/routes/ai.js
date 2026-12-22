@@ -189,6 +189,7 @@ router.post('/chat',
       let isAIGenerated = false;
       let citations = [];
       let ragDegraded = false;
+      let retrievalMode;
 
       // Try Groq AI first (redacting direct PII and validating output safety)
       if (groqClient) {
@@ -232,6 +233,7 @@ router.post('/chat',
             responseText = validated.text;
             isAIGenerated = true;
             citations = knowledge?.citations ?? [];
+            if (citations.length) retrievalMode = knowledge.retrievalMode;
           }
         } catch (aiError) {
           console.error('Groq AI error:', aiError.message);
@@ -264,6 +266,7 @@ router.post('/chat',
           isAIGenerated,
           citations,
           ragDegraded,
+          ...(retrievalMode ? { retrievalMode } : {}),
           crisisDetected,
           crisisInfo: crisisDetected ? {
             severity: crisisAnalysis.severity,

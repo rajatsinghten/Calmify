@@ -1,4 +1,4 @@
-const { searchApprovedChunks, normalizeTenantId } = require('../infrastructure/rag/knowledgeStore');
+const { searchApprovedChunks, normalizeTenantId, tokenize } = require('../infrastructure/rag/knowledgeStore');
 
 /**
  * Redact direct PII before retrieval queries or external embedding calls.
@@ -55,6 +55,7 @@ function withKnowledgeContext(prompt, result) {
 function createRagService({
   retriever = searchApprovedChunks,
   embedder = null,
+  useAtlasVector = false,
   maxContextChars = DEFAULT_MAX_CONTEXT_CHARS
 } = {}) {
   return Object.freeze({
@@ -68,8 +69,8 @@ function createRagService({
       const redactedQuery = redactQueryPII(typeof query === 'string' ? query.trim() : '');
       const safeTenantId = normalizeTenantId(tenantId);
 
-      if (!redactedQuery) {
-        return { chunks: [], citations: [], contextBlock: '', redactedQuery: '', degraded: false };
+      if (!tokenize(redactedQuery).length) {
+        return { chunks: [], citations: [], contextBlock: '', redactedQuery, degraded: false };
       }
 
       try {
@@ -78,14 +79,28 @@ function createRagService({
           queryEmbedding = await embedder(redactedQuery);
         }
 
-        const chunks = await retriever({
+        const request = {
           query: redactedQuery,
           tenantId: safeTenantId,
           categories,
           topK,
           minScore,
           queryEmbedding
-        });
+        };
+        let chunks;
+        let degraded = false;
+        let retrievalMode = 'lexical';
+        if (useAtlasVector) {
+          try {
+            const vectorQuery = redactedQuery.replace(/\[(?:EMAIL|PHONE|SSN|REDACTED_NUMBER)\]/g, ' ').replace(/\s+/g, ' ').trim();
+            chunks = await retriever({ ...request, query: vectorQuery, useAtlasVector: true });
+            if (chunks?.length) retrievalMode = 'atlas-vector';
+          } catch (error) {
+            degraded = true;
+            console.warn('Atlas vector retrieval failed; using lexical search:', error?.name || 'Error');
+          }
+        }
+        if (!chunks?.length) chunks = await retriever(request);
 
         const selected = selectContextChunks(Array.isArray(chunks) ? chunks : [], maxContextChars);
 
@@ -93,7 +108,8 @@ function createRagService({
           ...selected,
           citations: formatCitations(selected.chunks),
           redactedQuery,
-          degraded: false
+          ...(selected.chunks.length ? { retrievalMode } : {}),
+          degraded
         };
       } catch (error) {
         console.warn('RAG retrieval degraded; continuing without retrieved context:', error?.name || 'Error');
@@ -109,7 +125,7 @@ function createRagService({
   });
 }
 
-const ragService = createRagService();
+const ragService = createRagService({ useAtlasVector: process.env.RAG_RETRIEVAL_MODE === 'atlas-vector' });
 
 module.exports = {
   createRagService,

@@ -207,6 +207,26 @@ describe('Enterprise RAG Foundation', () => {
     warnSpy.mockRestore();
   });
 
+  test('falls back to lexical search when Atlas is unavailable', async () => {
+    const warning = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await seedStarterCorpus();
+      const retriever = jest.fn(async (request) => {
+        if (request.useAtlasVector) throw new Error('Atlas Search unavailable');
+        return searchApprovedChunks(request);
+      });
+      const result = await createRagService({ retriever, useAtlasVector: true })
+        .retrieveContext({ query: 'box breathing jane@example.test' });
+      expect(retriever).toHaveBeenNthCalledWith(1, expect.objectContaining({ useAtlasVector: true, query: 'box breathing' }));
+      expect(retriever).toHaveBeenCalledTimes(2);
+      expect(result.degraded).toBe(true);
+      expect(result.retrievalMode).toBe('lexical');
+      expect(result.citations[0].documentId).toBe('breathing-box');
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
   test('assistant-client forwards optional tenantId and user _id in transport payload', () => {
     const payload = toTransportRequest(
       { message: 'Need breathing help' },

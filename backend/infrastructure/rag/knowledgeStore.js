@@ -1,5 +1,6 @@
 const KnowledgeDocument = require('../../models/KnowledgeDocument');
 const { STARTER_KNOWLEDGE_CORPUS } = require('../../data/knowledgeCorpus');
+const { searchAtlasDocuments } = require('./atlasVectorSearch');
 
 const STOP_WORDS = new Set([
   'the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'can', 'had', 'her',
@@ -11,6 +12,7 @@ const STOP_WORDS = new Set([
 
 const MAX_QUERY_TERMS = 24;
 const MAX_CANDIDATE_DOCUMENTS = 24;
+const MIN_ATLAS_SCORE = 0.65;
 
 function normalizeTenantId(tenantId) {
   if (typeof tenantId !== 'string') return 'global';
@@ -159,7 +161,8 @@ async function searchApprovedChunks({
   categories = null,
   topK = 3,
   minScore = 0.25,
-  queryEmbedding = null
+  queryEmbedding = null,
+  useAtlasVector = false
 } = {}) {
   const safeTenant = normalizeTenantId(tenantId);
   const allowedTenants = safeTenant === 'global' ? ['global'] : ['global', safeTenant];
@@ -174,27 +177,28 @@ async function searchApprovedChunks({
   const queryTokens = [...new Set(tokenize(query))].slice(0, MAX_QUERY_TERMS);
   if (!queryTokens.length) return [];
 
-  filter.$text = { $search: queryTokens.join(' ') };
-  const docs = await KnowledgeDocument.find(filter)
-    .select('documentId tenantId title category source version tags chunks')
-    .sort({ relevance: { $meta: 'textScore' }, _id: 1 })
-    .limit(MAX_CANDIDATE_DOCUMENTS)
-    .maxTimeMS(1500)
-    .lean();
+  const docs = useAtlasVector
+    ? await searchAtlasDocuments(query, filter, Math.min(topK * 3, MAX_CANDIDATE_DOCUMENTS))
+    : await KnowledgeDocument.find({ ...filter, $text: { $search: queryTokens.join(' ') } })
+      .select('documentId tenantId title category source version tags chunks')
+      .sort({ relevance: { $meta: 'textScore' }, _id: 1 })
+      .limit(MAX_CANDIDATE_DOCUMENTS)
+      .maxTimeMS(1500)
+      .lean();
   const scored = [];
 
   for (const doc of docs) {
-    const chunks = Array.isArray(doc.chunks) ? doc.chunks : [];
-    for (const chunk of chunks) {
-      const lexical = scoreChunkLexical(queryTokens, doc, chunk);
+    const chunks = (doc.chunks ?? []).map(chunk => ({ chunk, lexical: scoreChunkLexical(queryTokens, doc, chunk) }));
+    const candidates = useAtlasVector ? chunks.sort((a, b) => b.lexical - a.lexical).slice(0, 1) : chunks;
+    for (const { chunk, lexical } of candidates) {
       const vector = (queryEmbedding && Array.isArray(chunk.embedding))
         ? cosineSimilarity(queryEmbedding, chunk.embedding)
         : 0;
-      const score = queryEmbedding && Array.isArray(chunk.embedding)
+      const score = useAtlasVector ? doc.score : queryEmbedding && Array.isArray(chunk.embedding)
         ? (vector * 0.7 + Math.min(lexical, 3) / 3 * 0.3)
         : lexical;
 
-      if (score >= minScore) {
+      if (Number.isFinite(score) && score >= (useAtlasVector ? Math.max(minScore, MIN_ATLAS_SCORE) : minScore)) {
         scored.push({
           documentId: doc.documentId,
           chunkId: chunk.chunkId,

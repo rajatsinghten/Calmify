@@ -33,7 +33,7 @@ The AI Assistant uses **retrieval-augmented generation (RAG)** to supply curated
 3. The service fits the selected excerpts into a bounded context and sends them as reference material alongside the request to Groq.
 4. The HTTP chat endpoint returns the sources supplied to the model and saves them with the assistant message. Retrieval failures can fall back to generation without retrieved context. Provider failures can fall back to rule-based replies.
 
-The starter collection covers grounding, breathing, thought records, sleep habits, and crisis resources. The public HTTP Assistant searches the global corpus. The repository supports tenant-filtered lookups when a trusted caller supplies a tenant ID. The current default uses MongoDB text search to shortlist up to 24 approved documents, then ranks their chunks by keyword match. The optional embedding interface has no configured production provider or Atlas Vector Search index.
+The starter collection covers grounding, breathing, thought records, sleep habits, and crisis resources. The public HTTP Assistant searches the global corpus. The repository supports tenant-filtered lookups when a trusted caller supplies a tenant ID. The current default uses MongoDB text search to shortlist up to 24 approved documents, then ranks their chunks by keyword match. Atlas deployments can opt into semantic retrieval with the versioned Vector Search index and Voyage AI automated embeddings. Lexical retrieval remains available as a fallback.
 
 ## Architecture
 
@@ -104,5 +104,5 @@ The backend integration suite covers authentication, authorization, session and 
 | --- | --- |
 | Modular backend | Domain routing, serializable contracts, repository ownership, shared configuration, and API versioning are implemented. Some legacy controllers still perform data access directly. |
 | Service extraction | Split processes, Redis coordination, and durable event retries are implemented. Some cross-service operations still use in-process adapters. Database separation, atomic alert and outbox writes, and end-recipient acknowledgment remain open. |
-| RAG foundation | Approved starter corpus, lexical retrieval, context budgeting, redaction, degradation handling, and HTTP citation persistence are implemented. Larger-corpus retrieval, governed ingestion, verified tenant membership, and systematic retrieval evaluation remain open. |
+| RAG foundation | Approved starter corpus, lexical and opt-in Atlas semantic retrieval, context budgeting, redaction, fallback, and HTTP citation persistence are implemented. Governed ingestion, verified tenant membership, and larger-corpus retrieval evaluation remain open. |
 | Hosting | The demonstration frontend uses Vercel and the API uses Render with MongoDB Atlas. The repository also includes local Compose and Render Blueprint configuration. |

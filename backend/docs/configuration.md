@@ -14,6 +14,7 @@ never in source control.
 | `API_RATE_LIMIT_MAX` | requests per 15-minute API window | `1000` |
 | `AI_RATE_LIMIT_MAX` | requests per 15-minute AI window | `60` |
 | `RAG_ENABLED` | set to `false` to disable Assistant knowledge retrieval | `true` |
+| `RAG_RETRIEVAL_MODE` | use `atlas-vector` for semantic retrieval or `lexical` for MongoDB text search | `lexical` |
 | `AUTH_RATE_LIMIT_MAX` | unsuccessful login requests per IP per 15-minute window | `30` |
 | `REDIS_URL` | Redis connection for shared rate limits and Socket.IO fanout | unset |
 | `REDIS_RATE_LIMIT_PREFIX` | namespace for distributed rate-limit keys | `calmify:rate-limit` |
@@ -43,3 +44,24 @@ supplied to the model and indicates when a retrieval error degraded the response
 Retrieval uses the MongoDB text index on `title`, `content`, and `tags` to
 shortlist up to 24 approved documents before ranking individual chunks. Run the
 seed command during deployment setup to initialize the index and starter corpus.
+
+### Atlas Vector Search
+
+With `MONGODB_URI` pointed at Atlas, run `npm run setup:knowledge-vector` to seed
+missing starter records, create the versioned `calmify_knowledge_vector_v1`
+index, and verify that it can retrieve a starter source. Rerunning the command
+preserves the existing search index and corpus approval decisions.
+
+Set `RAG_RETRIEVAL_MODE=atlas-vector` on the Assistant process only after the
+check passes. Atlas generates document and query embeddings using Voyage AI
+`voyage-4-lite`. Query text is redacted before embedding. Keep personal
+or confidential content out of the knowledge collection and review the project's
+embedding data-handling settings before enabling this mode for real users.
+Atlas prefilters by approval, tenant, and category. The query checks those fields
+again against the underlying records before using their text. Atlas ranks documents
+and Calmify selects one excerpt per source. If the index is unavailable or
+returns no qualifying matches, the service falls back to lexical retrieval.
+Index or query errors mark the response as degraded.
+When the HTTP Assistant includes citations, `retrievalMode` identifies the search
+path used for those sources. Atlas embedding throughput depends on the project's
+rate limits. Use lexical mode if that capacity is unsuitable for the deployment.
