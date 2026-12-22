@@ -463,12 +463,11 @@ class AIChatbot {
 
       const intent = conversation.detectIntent(messageText);
       const tenantId = session?.tenantId || safeUser?.tenantId || 'global';
-      const ragEnabled = process.env.RAG_ENABLED !== 'false';
+      const ragEnabled = Boolean(groqClient) && intent.intent !== 'crisis' && process.env.RAG_ENABLED !== 'false';
       const ragResult = ragEnabled
         ? await ragService.retrieveContext({
             query: messageText,
             tenantId,
-            categories: intent?.intent === 'crisis' ? ['crisis', 'grounding'] : null,
             topK: 3
           })
         : { chunks: [], citations: [], contextBlock: '', degraded: false };
@@ -477,7 +476,7 @@ class AIChatbot {
       if (response && typeof response === 'object') {
         response.metadata = {
           ...(response.metadata || {}),
-          ...(ragResult.citations.length > 0 ? { citations: ragResult.citations } : {}),
+          ...(response.metadata?.aiGenerated && ragResult.citations.length ? { citations: ragResult.citations } : {}),
           ...(ragResult.degraded ? { ragDegraded: true } : {})
         };
       }

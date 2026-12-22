@@ -56,7 +56,15 @@ const validateRegistration = [
   body('role')
     .optional()
     .isIn(['patient'])
-    .withMessage('Self-registration is only permitted for patient accounts')
+    .withMessage('Self-registration is only permitted for patient accounts'),
+
+  body(['profile.firstName', 'profile.lastName', 'profile.preferredName'])
+    .optional()
+    .isString().bail().trim().isLength({ max: 60 })
+    .withMessage('Names must be 60 characters or fewer'),
+
+  body('profile.age').optional().isInt({ min: 13, max: 120 }).toInt()
+    .withMessage('Age must be between 13 and 120')
 ];
 
 // Admin/counselor registration validation (used only by admin endpoints)
@@ -103,6 +111,11 @@ const validateLogin = [
 
 // Profile update validation
 const validateProfileUpdate = [
+  body('profile.preferredName')
+    .optional()
+    .isString().bail().trim().isLength({ max: 60 })
+    .withMessage('Preferred name must be 60 characters or fewer'),
+
   body('profile.firstName')
     .optional()
     .isString()

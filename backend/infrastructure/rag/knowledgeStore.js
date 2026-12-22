@@ -9,6 +9,9 @@ const STOP_WORDS = new Set([
   'could', 'them', 'very', 'feel', 'feeling'
 ]);
 
+const MAX_QUERY_TERMS = 24;
+const MAX_CANDIDATE_DOCUMENTS = 24;
+
 function normalizeTenantId(tenantId) {
   if (typeof tenantId !== 'string') return 'global';
   const trimmed = tenantId.trim();
@@ -66,8 +69,9 @@ function chunkText(content, { documentId, maxChunkChars = 500, overlapChars = 60
 function tokenize(text) {
   if (typeof text !== 'string') return [];
   return text
+    .replace(/\[(?:EMAIL|PHONE|SSN|REDACTED_NUMBER)\]/gi, ' ')
     .toLowerCase()
-    .replace(/[^a-z0-9\s-]/g, ' ')
+    .replace(/[^a-z0-9\s]/g, ' ')
     .split(/\s+/)
     .filter((tok) => tok.length >= 2 && !STOP_WORDS.has(tok));
 }
@@ -167,12 +171,16 @@ async function searchApprovedChunks({
     filter.category = { $in: categories };
   }
 
+  const queryTokens = [...new Set(tokenize(query))].slice(0, MAX_QUERY_TERMS);
+  if (!queryTokens.length) return [];
+
+  filter.$text = { $search: queryTokens.join(' ') };
   const docs = await KnowledgeDocument.find(filter)
     .select('documentId tenantId title category source version tags chunks')
+    .sort({ relevance: { $meta: 'textScore' }, _id: 1 })
+    .limit(MAX_CANDIDATE_DOCUMENTS)
     .maxTimeMS(1500)
     .lean();
-
-  const queryTokens = [...new Set(tokenize(query))];
   const scored = [];
 
   for (const doc of docs) {

@@ -3,6 +3,7 @@ import React, { useState, useEffect } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { apiService, Session } from '../services/api';
 import { Layout } from '@/components/Layout';
+import { DashboardSkeleton, SessionListSkeleton } from '@/components/LoadingSkeletons';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -156,9 +157,7 @@ const PeerCounselorDashboard: React.FC = () => {
   if (loading) {
     return (
       <Layout>
-        <div className="min-h-screen flex items-center justify-center">
-          <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-primary"></div>
-        </div>
+        <DashboardSkeleton />
       </Layout>
     );
   }
@@ -381,10 +380,7 @@ const PeerCounselorDashboard: React.FC = () => {
               <CardContent>
                 <div className="space-y-4">
                   {availableLoading ? (
-                    <div className="text-center py-8">
-                      <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary mx-auto"></div>
-                      <p className="text-muted-foreground mt-2">Loading available sessions...</p>
-                    </div>
+                    <SessionListSkeleton count={3} label="Loading available sessions…" />
                   ) : availableSessions.length === 0 ? (
                     <div className="text-center py-8">
                       <Users className="h-12 w-12 mx-auto text-muted-foreground mb-4" />

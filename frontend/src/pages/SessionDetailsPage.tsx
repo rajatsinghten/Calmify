@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { Layout } from '@/components/Layout';
+import { SessionDetailsSkeleton } from '@/components/LoadingSkeletons';
 import { useAuth } from '../contexts/AuthContext';
 import { apiService, Session } from '../services/api';
 import { Button } from "@/components/ui/button";
@@ -236,13 +237,8 @@ export default function SessionDetailsPage() {
 
   if (loading) {
     return (
-      <Layout >
-        <div className="flex items-center justify-center min-h-screen">
-          <div className="flex items-center gap-2">
-            <Loader2 className="h-6 w-6 animate-spin" />
-            <span>Loading session...</span>
-          </div>
-        </div>
+      <Layout>
+        <SessionDetailsSkeleton />
       </Layout>
     );
   }

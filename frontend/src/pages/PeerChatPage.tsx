@@ -3,6 +3,7 @@ import { useAuth } from "../contexts/AuthContext";
 import { apiService } from "../services/api";
 import { useChatSocket } from "../hooks/useSocket";
 import { Layout } from "@/components/Layout";
+import { SessionListSkeleton } from "@/components/LoadingSkeletons";
 import { ChatBubble } from "@/components/ChatBubble";
 import { ChatHeader } from "@/components/ChatHeader";
 import { ChatInput } from "@/components/ChatInput";
@@ -331,10 +332,7 @@ export default function PeerChatPage() {
             )}
 
             {loading ? (
-              <div className="text-center py-8">
-                <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary mx-auto"></div>
-                <p className="text-sm text-muted-foreground mt-2">Loading sessions...</p>
-              </div>
+              <SessionListSkeleton count={3} label="Loading sessions…" />
             ) : availableSessions.length === 0 ? (
               <div className="text-center py-8">
                 <Users className="h-12 w-12 text-muted-foreground mx-auto mb-4" />

@@ -3,6 +3,7 @@ import { useAuth } from "../contexts/AuthContext";
 import { useNavigate } from "react-router-dom";
 import { apiService } from "../services/api";
 import { Layout } from "@/components/Layout";
+import { ChatHistorySkeleton } from "@/components/LoadingSkeletons";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card } from "@/components/ui/card";
@@ -28,11 +29,28 @@ import {
 } from "lucide-react";
 import { format, formatDistance } from "date-fns";
 
+interface KnowledgeSource {
+  documentId: string;
+  title: string;
+  source: string;
+}
+
+function sourceHref(source: string) {
+  try {
+    const url = new URL(source);
+    if (url.protocol === 'https:' && !url.username && !url.password) return url.href;
+  } catch {
+    // Older source records may use a plain-text publisher label.
+  }
+  return undefined;
+}
+
 interface Message {
   id: string;
   text: string;
   isBot: boolean;
   timestamp: Date;
+  citations?: KnowledgeSource[];
   crisisDetected?: boolean;
   crisisInfo?: {
     severity: string;
@@ -146,6 +164,7 @@ export default function ChatbotPage() {
             text: msg.content,
             isBot: msg.role === 'assistant',
             timestamp: new Date(msg.timestamp),
+            citations: msg.citations,
             crisisDetected: msg.crisisDetected || false
           }));
           setMessages(convertedMessages);
@@ -216,6 +235,7 @@ export default function ChatbotPage() {
           text: response.data.response,
           isBot: true,
           timestamp: new Date(),
+          citations: response.data.citations,
           crisisDetected: response.data.crisisDetected,
           crisisInfo: response.data.crisisInfo
         };
@@ -327,6 +347,7 @@ export default function ChatbotPage() {
           text: msg.content,
           isBot: msg.role === 'assistant',
           timestamp: new Date(msg.timestamp),
+          citations: msg.citations,
           crisisDetected: msg.crisisDetected || false
         }));
         
@@ -442,10 +463,7 @@ export default function ChatbotPage() {
 
                 {/* Past Sessions */}
                 {loadingHistory ? (
-                  <div className="p-4 text-center">
-                    <RefreshCw className="h-4 w-4 animate-spin mx-auto mb-2" />
-                    <p className="text-xs text-muted-foreground">Loading chat history...</p>
-                  </div>
+                  <ChatHistorySkeleton count={4} />
                 ) : pastSessions.length === 0 ? (
                   <div className="p-4 text-center">
                     <MessageCircle className="h-8 w-8 text-muted-foreground mx-auto mb-2" />
@@ -586,6 +604,23 @@ export default function ChatbotPage() {
                           : 'bg-primary text-primary-foreground border border-primary shadow-sm'
                       } ${message.crisisDetected ? 'border-destructive/40 bg-destructive/15' : ''}`}>
                         <p className="text-sm whitespace-pre-wrap">{message.text}</p>
+                        {message.isBot && Boolean(message.citations?.length) && (
+                          <details className="mt-3 border-t border-border pt-2 text-xs">
+                            <summary className="cursor-pointer rounded-sm font-medium text-muted-foreground">
+                              Reference sources
+                            </summary>
+                            <ul className="mt-2 space-y-1">
+                              {message.citations?.map((citation) => {
+                                const href = sourceHref(citation.source);
+                                return (
+                                  <li key={citation.documentId} className="break-words">
+                                    {href ? <a href={href} target="_blank" rel="noopener noreferrer" className="text-primary underline underline-offset-2">{citation.title}</a> : citation.title}
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          </details>
+                        )}
                         
                         {/* Crisis Counselor Booking Button */}
                         {message.crisisDetected && message.crisisInfo?.redirectToCounselor && (

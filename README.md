@@ -1,85 +1,108 @@
-# 🧠 Calmify — AI-Powered Mental Health Support Platform
+# Calmify
 
 <div align="center">
-  <img src="frontend/public/calmifylogo.png" alt="Calmify Logo" width="180" />
-  <p><strong>A comprehensive, secure, and modern mental health platform featuring AI-powered support, real-time peer & professional counseling, and standardized psychological assessments.</strong></p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="frontend/public/meditation-white.png" />
+    <img src="frontend/public/meditation.png" alt="Calmify" width="112" />
+  </picture>
+  <p><strong>A mental wellbeing project with an AI assistant, retrieval-augmented generation, and real-time support workflows.</strong></p>
 </div>
 
----
+Calmify is an enterprise-oriented software project that brings together AI conversations, peer and counselor session requests, wellbeing assessments, and meditation resources. Its architecture includes role-scoped APIs, domain repositories, optional split-service deployment, and durable notification processing. The current deployment is a project demonstration. See [what is implemented and what remains](#delivery-status) for the scope of its production readiness.
 
-## 🔑 Test Credentials
+[Open Calmify](https://calmify-tau.vercel.app/) · [Backend readiness](https://calmifybackend.onrender.com/api/v1/health)
 
-Use these pre-configured accounts to log in and explore the role-based workflows:
+## What you can do
 
-| Role | Email | Password | Purpose |
-| :--- | :--- | :--- | :--- |
-| **Patient** | `patient@calmify.com` | Password from local seed output | Chat with AI, request peer support/counseling, take health tests |
-| **Peer Volunteer** | `peer@calmify.com` | Password from local seed output | Accept pending support request sessions, chat with peers |
-| **Professional Counselor** | `counselor@calmify.com` | Password from local seed output | Accept clinical sessions, write patient notes & records |
-| **Administrator** | `admin@calmify.com` | Password from local seed output | View system analytics and platform moderation metrics |
+| Area | Features |
+| --- | --- |
+| AI Assistant | Start or revisit a conversation, receive responses grounded in curated sources, and use rule-based fallback when model generation is unavailable. |
+| Peer and counselor support | Request a session, follow its status, and chat over Socket.IO. Helpers can review and accept requests within their role. |
+| Assessments | Complete GAD-7, PHQ-9, GHQ-12, and a daily-impact question through a guided flow and revisit saved results. |
+| Crisis and wellbeing tools | Find crisis resources, browse meditation guides and media, and surface safety alerts to authorized responders when configured. |
+| Accounts and administration | Use email or an anonymous session, manage profile details, and access role-specific dashboards, notes, or analytics. |
 
-Run the seed script below against a local Calmify database. It creates missing demo accounts and keeps existing accounts and passwords. Set `SEED_DEFAULT_PASSWORD` or the role-specific `SEED_*_PASSWORD` variables before the first seed to choose the passwords.
+Calmify provides educational and general wellbeing support. It does not provide diagnosis or emergency response. Automated flags and notifications do not guarantee that a responder will see or act on an alert.
 
----
+## How retrieval works
 
-## ⚡ Getting Started
+The AI Assistant uses **retrieval-augmented generation (RAG)** to supply curated knowledge to Groq before it generates a reply.
 
-### 1. Prerequisites
-- Node.js (v18+)
-- MongoDB Atlas cluster or local MongoDB instance
+1. The Assistant checks for crisis indicators before the standard HTTP retrieval path.
+2. The retrieval service redacts common direct identifiers in the search query and selects relevant chunks from approved records in MongoDB's `knowledge_documents` collection.
+3. The service fits the selected excerpts into a bounded context and sends them as reference material alongside the request to Groq.
+4. The HTTP chat endpoint returns the sources supplied to the model and saves them with the assistant message. Retrieval failures can fall back to generation without retrieved context. Provider failures can fall back to rule-based replies.
 
-### 2. Backend Setup
-1. Navigate to the backend directory:
-   ```bash
-   cd backend
-   ```
-2. Install dependencies:
-   ```bash
-   npm ci --include=dev
-   ```
-3. Copy `.env.example` to `.env`. Set two distinct JWT secrets and point `MONGODB_URI` at your running MongoDB instance. The Groq key is optional for local authentication.
-4. Optionally create demo users in your local database:
-   ```bash
-   npm run seed
-   ```
-5. Start the development server (runs on port `5001`):
-   ```bash
-   npm run dev
-   ```
+The starter collection covers grounding, breathing, thought records, sleep habits, and crisis resources. The public HTTP Assistant searches the global corpus. The repository supports tenant-filtered lookups when a trusted caller supplies a tenant ID. The current default uses MongoDB text search to shortlist up to 24 approved documents, then ranks their chunks by keyword match. The optional embedding interface has no configured production provider or Atlas Vector Search index.
 
-`GET /health` checks whether the backend process is listening. `GET /api/health` returns HTTP 503 until MongoDB is connected. The backend retries the initial connection with backoff.
+## Architecture
 
-### Connect the backend to MongoDB Atlas
+| Component | Responsibility |
+| --- | --- |
+| React, TypeScript, and Vite | Browser application and guided workflows |
+| Express gateway | Health checks, route versioning, and optional routing to split services |
+| Identity and Messaging workspaces | Registration, sessions, token rotation, message operations, and Socket.IO |
+| Care, Safety, and Assistant | Session assignment, crisis handling, and AI orchestration |
+| MongoDB / Atlas | App records, approved knowledge, and notification outbox |
+| Redis and notification worker | Optional shared rate limits, room fanout, and retried outbox delivery |
+| Groq | Hosted model generation |
 
-Calmify connects directly through the MongoDB driver. The ChatGPT Atlas plugin has a separate connection.
+The backend runs as one Node process for straightforward hosting or as separate gateway, Identity, Messaging, Safety, Assistant, and notification processes with Docker Compose. Both modes preserve `/api/*`, with equivalent `/api/v1/*` routes. The split deployment still shares MongoDB and JWT configuration.
 
-- In Atlas, open **Connect → Drivers** for the target cluster. Use a database user with access to the Calmify database and allow the backend's outbound IP in Atlas.
-- For a backend running on your Mac, set the Atlas driver URI as `MONGODB_URI` in the ignored `backend/.env` file. For the hosted backend, set it in the Render service's environment. Include the intended database name in the URI.
-- Restart the backend and check `GET /api/health`. It returns HTTP 200 with `database: connected` once the connection is ready.
+[Architecture](backend/docs/architecture.md) · [API](backend/docs/api.md) · [Configuration](backend/docs/configuration.md) · [Split deployment](backend/docs/service-deployment.md)
 
-Switching the URI leaves local data in the local database. Move users and other records separately if the Atlas database needs that data.
+## Run locally
 
-### 3. Frontend Setup
-1. Navigate to the frontend directory:
-   ```bash
-   cd ../frontend
-   ```
-2. Install dependencies:
-   ```bash
-   npm install
-   ```
-3. Create a `.env` file based on `.env.example` (points to `http://localhost:5001/api`, matching the backend port).
-4. Start the Vite development server (runs on port `8080`):
-   ```bash
-   npm run dev
-   ```
+Use Node.js 22 and npm with a local MongoDB instance or a dedicated Atlas development database. Redis is optional in single-process mode.
 
----
+### Backend
 
-## ✨ Core Features
+```bash
+cd backend
+npm ci --include=dev
+cp .env.example .env
+```
 
-- **AI-Powered Chatbot:** Empathic, context-aware AI psychology assistant using Azure OpenAI (CBT & DBT principles).
-- **Crisis Detection & Mitigation:** Scans user inputs for suicide or self-harm keywords, automatically escalates to emergency state, and redirects to Indian national support networks.
-- **Real-Time Counseling Chat:** Socket.io-driven chatrooms connecting patients with volunteers (peer support) and professionals (counselors).
-- **Standardized Assessments:** Standardized mental wellness questionnaires including PHQ-9 (Depression), GAD-7 (Anxiety), and GHQ-12 (General Health).
-- **Counselor Documentation:** Secured case record templates and session ratings.
+Set `MONGODB_URI` with the development database name and configure distinct `JWT_SECRET` and `JWT_REFRESH_SECRET` values. To enable live AI generation, set `GROQ_API_KEY` and a model the key can access, such as `openai/gpt-oss-20b`. Keep credentials in the ignored `.env` file or the host's secret settings.
+
+```bash
+npm run seed:knowledge
+npm run dev
+```
+
+The seed adds missing starter documents while preserving existing records and approval decisions. The server listens on `http://localhost:5001`. `GET /health` checks process liveness. `GET /api/v1/health` checks database readiness.
+
+### Frontend
+
+In a separate terminal:
+
+```bash
+cd frontend
+npm ci
+cp .env.example .env
+npm run dev
+```
+
+Open [localhost:8080](http://localhost:8080). The example frontend configuration points to `http://localhost:5001/api`.
+
+### Demo accounts
+
+Run `npm run seed` from `backend/` against a disposable local database. The command prints the seeded credentials, creates accounts for the patient, peer, counselor, and administrator workflows, and preserves existing accounts. `SEED_DEFAULT_PASSWORD` or role-specific `SEED_*_PASSWORD` variables can set the initial passwords.
+
+### Verification
+
+```bash
+npm --prefix backend test -- --runInBand --coverage=false
+npm --prefix frontend run build
+```
+
+The backend integration suite covers authentication, authorization, session and messaging workflows, crisis handling, service boundaries, and retrieval behavior using disposable MongoDB.
+
+## Delivery status
+
+| Area | Current status |
+| --- | --- |
+| Modular backend | Domain routing, serializable contracts, repository ownership, shared configuration, and API versioning are implemented. Some legacy controllers still perform data access directly. |
+| Service extraction | Split processes, Redis coordination, and durable event retries are implemented. Some cross-service operations still use in-process adapters. Database separation, atomic alert and outbox writes, and end-recipient acknowledgment remain open. |
+| RAG foundation | Approved starter corpus, lexical retrieval, context budgeting, redaction, degradation handling, and HTTP citation persistence are implemented. Larger-corpus retrieval, governed ingestion, verified tenant membership, and systematic retrieval evaluation remain open. |
+| Hosting | The demonstration frontend uses Vercel and the API uses Render with MongoDB Atlas. The repository also includes local Compose and Render Blueprint configuration. |

@@ -2,6 +2,7 @@ import { useState, useEffect } from "react";
 import { useAuth } from "../contexts/AuthContext";
 import { apiService } from "../services/api";
 import { Layout } from "@/components/Layout";
+import { AnalyticsSkeleton } from "@/components/LoadingSkeletons";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -251,10 +252,7 @@ export default function AdminAnalyticsPage() {
           )}
 
           {loading ? (
-            <div className="text-center py-12">
-              <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-primary mx-auto mb-4"></div>
-              <p className="text-muted-foreground">Loading analytics...</p>
-            </div>
+            <AnalyticsSkeleton />
           ) : (
             <>
               {/* Key Metrics */}

@@ -25,7 +25,7 @@ const hashRefreshToken = (token: string) => (
   crypto.createHash('sha256').update(token).digest('hex')
 );
 
-const ALLOWED_PROFILE_FIELDS = ['firstName', 'lastName', 'age', 'bio', 'avatar'];
+const ALLOWED_PROFILE_FIELDS = ['firstName', 'lastName', 'preferredName', 'age', 'bio', 'avatar'];
 const ALLOWED_PREFERENCE_FIELDS = ['crisisAlerts', 'emailNotifications', 'anonymousMode'];
 
 function pickFields(value: unknown, fields: string[]) {
@@ -106,12 +106,15 @@ export function createIdentityRouter({ accounts, auth, validation, jwt, rateLimi
           });
         }
 
+        const profile = pickFields(req.body.profile, ['firstName', 'lastName', 'preferredName', 'age']);
+
         // Create new patient user
         const { user, token, refreshToken } = await registerAccount({
           username,
           email,
           password,
-          role: 'patient'
+          role: 'patient',
+          profile
         });
 
 

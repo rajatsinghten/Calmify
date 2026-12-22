@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
-import { ArrowRight, Calendar, Loader2, MessageCircle } from 'lucide-react';
+import { ArrowRight, Calendar, MessageCircle } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { DuskPage, duskMuted, duskPanel, duskTile } from '@/components/DuskPage';
 import { flowPrimary, flowSecondary } from '@/components/GuidedFlow';
+import { DuskSessionsSkeleton } from '@/components/LoadingSkeletons';
 import { Button } from '@/components/ui/button';
 import { useAuth } from '@/contexts/AuthContext';
 import { apiService, type Session } from '@/services/api';
@@ -90,7 +91,7 @@ export default function MySessionsPage() {
           <Button variant="outline" className={flowSecondary} onClick={() => setRefresh((value) => value + 1)} disabled={loading}>Refresh available sessions</Button>
         )}
         {loading ? (
-          <p role="status" className={`${duskMuted} flex items-center gap-2 py-5`}><Loader2 className="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" /> Loading sessions…</p>
+          <DuskSessionsSkeleton count={3} label="Loading sessions…" />
         ) : loadError ? (
           <div className={`${duskTile} space-y-3 p-5`}>
             <p role="alert">Couldn’t load sessions.</p>

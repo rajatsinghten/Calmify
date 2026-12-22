@@ -3,6 +3,7 @@ import { ArrowLeft, ArrowRight, Loader2, MessageCircle } from 'lucide-react';
 import { Link, useNavigate } from 'react-router-dom';
 import { authFieldStyle, authLinkStyle } from '@/components/AuthDialog';
 import { FlowProgress, GuidedFlow, flowOption, flowPrimary, flowSecondary } from '@/components/GuidedFlow';
+import { DuskSessionsSkeleton } from '@/components/LoadingSkeletons';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -108,9 +109,7 @@ export default function SupportRequestFlow({ helperType, crisisRequest }: {
     <GuidedFlow>
       <h1 className="mb-5 font-display text-2xl font-medium sm:text-3xl">{flowName}</h1>
       {checking ? (
-        <p role="status" className="flex items-center gap-2 text-[var(--color-muted)]">
-          <Loader2 className="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" /> Checking your sessions…
-        </p>
+        <DuskSessionsSkeleton count={2} label="Checking your sessions…" />
       ) : checkFailed ? (
         <div className="space-y-4">
           <p role="alert">We couldn’t check your existing sessions.</p>

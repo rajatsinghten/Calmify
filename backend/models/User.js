@@ -71,6 +71,10 @@ const userSchema = new mongoose.Schema({
       type: String,
       trim: true
     },
+    preferredName: {
+      type: String,
+      trim: true
+    },
     age: {
       type: Number,
       min: 13,

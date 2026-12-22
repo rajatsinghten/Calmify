@@ -1,6 +1,7 @@
 import React from 'react';
 import { Navigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
+import { AppShellSkeleton } from './LoadingSkeletons';
 
 interface RoleBasedRouteProps {
   allowedRoles?: string[];
@@ -17,11 +18,7 @@ export const RoleBasedRoute: React.FC<RoleBasedRouteProps> = ({
 
   // Show loading if auth is still loading
   if (isLoading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center">
-        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div>
-      </div>
-    );
+    return <AppShellSkeleton />;
   }
 
   // Redirect to login if not authenticated

@@ -40,3 +40,6 @@ target database. The command adds missing starter records to
 `knowledge_documents` and preserves existing records, including revoked approvals.
 The HTTP Assistant uses the global corpus. Its chat response includes the sources
 supplied to the model and indicates when a retrieval error degraded the response.
+Retrieval uses the MongoDB text index on `title`, `content`, and `tags` to
+shortlist up to 24 approved documents before ranking individual chunks. Run the
+seed command during deployment setup to initialize the index and starter corpus.

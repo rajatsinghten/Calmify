@@ -7,7 +7,6 @@ const {
 } = require('../infrastructure/rag/knowledgeStore');
 const { createRagService, redactQueryPII } = require('../services/ragService');
 const { toTransportRequest } = require('../infrastructure/assistant-client');
-const aiChatbot = require('../utils/aiChatbot');
 const request = require('supertest');
 const express = require('express');
 const { AIChat, User } = require('../models');
@@ -17,9 +16,16 @@ const KnowledgeDocument = require('../models/KnowledgeDocument');
 const mockCompletion = jest.fn();
 jest.mock('openai', () => jest.fn(() => ({ chat: { completions: { create: mockCompletion } } })));
 
+const originalKey = process.env.GROQ_API_KEY;
+process.env.GROQ_API_KEY = 'test-key';
+const aiChatbot = require('../utils/aiChatbot');
+if (originalKey === undefined) delete process.env.GROQ_API_KEY;
+else process.env.GROQ_API_KEY = originalKey;
+
 describe('Enterprise RAG Foundation', () => {
   beforeAll(async () => {
     await connectTestDb();
+    await KnowledgeDocument.init();
   });
 
   afterEach(async () => {
@@ -143,6 +149,23 @@ describe('Enterprise RAG Foundation', () => {
     expect(alphaIds).not.toContain('draft-doc');
   });
 
+  test.each([
+    ['box breathing for stress', 'breathing-box'],
+    ['practice sensory grounding', 'grounding-54321'],
+    ['balanced automatic thoughts cbt', 'cbt-thought-record'],
+    ['healthy sleep routine and caffeine', 'sleep-hygiene-basics']
+  ])('retrieves the expected starter source for %s', async (query, documentId) => {
+    await seedStarterCorpus();
+    const results = await searchApprovedChunks({ query });
+    expect(results.map((result) => result.documentId)).toContain(documentId);
+  });
+
+  test('returns no sources for unrelated queries and redaction markers', async () => {
+    await seedStarterCorpus();
+    await expect(searchApprovedChunks({ query: 'paleontology fossils' })).resolves.toEqual([]);
+    await expect(searchApprovedChunks({ query: '[EMAIL] [PHONE]' })).resolves.toEqual([]);
+  });
+
   test('redacts direct PII before passing query to retriever or embedder', async () => {
     const received = { query: null, embedInput: null };
     const service = createRagService({
@@ -204,6 +227,7 @@ describe('Enterprise RAG Foundation', () => {
 
   test('aiChatbot.generateAIResponse attaches curated citations to response metadata', async () => {
     await seedStarterCorpus();
+    mockCompletion.mockResolvedValueOnce({ choices: [{ message: { content: 'Try a gentle breath and count slowly.' } }] });
     const response = await aiChatbot.generateAIResponse(
       { message: 'How do I do box breathing for stress?' },
       { _id: 'rag-session-1', tenantId: 'global' },
@@ -213,5 +237,13 @@ describe('Enterprise RAG Foundation', () => {
     expect(response.content?.text).toBeTruthy();
     expect(Array.isArray(response.metadata?.citations)).toBe(true);
     expect(response.metadata.citations.some((c) => c.documentId === 'breathing-box')).toBe(true);
+
+    mockCompletion.mockResolvedValueOnce({ choices: [] });
+    const fallback = await aiChatbot.generateAIResponse(
+      { message: 'How do I do box breathing for stress?' },
+      { _id: 'rag-fallback' },
+      { role: 'patient' }
+    );
+    expect(fallback.metadata.citations).toBeUndefined();
   });
 });

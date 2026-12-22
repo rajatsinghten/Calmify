@@ -2,6 +2,7 @@ import { useState, useEffect } from "react";
 import { useAuth } from "@/contexts/AuthContext";
 import { useNavigate } from "react-router-dom";
 import { Layout } from "@/components/Layout";
+import { NotesGridSkeleton } from "@/components/LoadingSkeletons";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -605,19 +606,7 @@ export default function CounselorNotesPage() {
         {/* Notes List */}
         <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-6">
           {loading ? (
-            Array.from({ length: 6 }).map((_, index) => (
-              <Card key={index} className="animate-pulse">
-                <CardContent className="p-4">
-                  <div className="h-4 bg-gray-200 rounded mb-2"></div>
-                  <div className="h-3 bg-gray-200 rounded mb-4"></div>
-                  <div className="h-16 bg-gray-200 rounded mb-4"></div>
-                  <div className="flex gap-2">
-                    <div className="h-6 bg-gray-200 rounded px-3"></div>
-                    <div className="h-6 bg-gray-200 rounded px-3"></div>
-                  </div>
-                </CardContent>
-              </Card>
-            ))
+            <NotesGridSkeleton count={6} />
           ) : filteredNotes.length > 0 ? (
             filteredNotes.map((note) => (
               <Card key={note._id} className="hover:shadow-md transition-shadow">

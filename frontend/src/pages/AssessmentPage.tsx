@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { FlowProgress, GuidedFlow, flowOption, flowPrimary, flowSecondary } from '@/components/GuidedFlow';
+import { QuestionnaireSkeleton } from '@/components/LoadingSkeletons';
 import { useAuth } from '../contexts/AuthContext';
 import { apiService } from '../services/api';
 import { Button } from "@/components/ui/button";
@@ -549,12 +550,7 @@ If you are experiencing thoughts of self-harm or suicide, please contact emergen
   if (checkingExisting) {
     return (
       <GuidedFlow wide>
-        <div className="flex items-center justify-center min-h-48">
-          <div className="flex items-center gap-2">
-            <Loader2 className="h-6 w-6 animate-spin" />
-            <span>Checking for existing assessment...</span>
-          </div>
-        </div>
+        <QuestionnaireSkeleton label="Checking for existing assessment…" />
       </GuidedFlow>
     );
   }
@@ -876,15 +872,9 @@ If you are experiencing thoughts of self-harm or suicide, please contact emergen
   if (loading) {
     return (
       <GuidedFlow wide>
-        <div className="flex items-center justify-center min-h-48">
-          <div className="flex flex-col items-center gap-4">
-            <Loader2 className="h-8 w-8 animate-spin" />
-            <span className="text-lg">Calculating your results...</span>
-            {submittingAssessment && (
-              <span className="text-sm text-muted-foreground">Saving to database...</span>
-            )}
-          </div>
-        </div>
+        <QuestionnaireSkeleton
+          label={submittingAssessment ? 'Saving and calculating your results…' : 'Calculating your results…'}
+        />
       </GuidedFlow>
     );
   }
