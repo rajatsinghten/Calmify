@@ -14,6 +14,7 @@
     "seed": "node scripts/seedDatabase.js",
     "seed:knowledge": "node scripts/seedKnowledge.js",
     "setup:knowledge-vector": "node scripts/setupKnowledgeVector.js",
+    "knowledge:manage": "node scripts/manageKnowledge.js",
     "docker:build": "docker build -t calmify-backend .",
     "docker:run": "docker run -p 3000:3000 --env-file .env calmify-backend",
     "prepare": "node -e \"if (process.env.NODE_ENV !== 'production' && !process.env.CI) { try { require('husky').install() } catch (e) { if (e.code !== 'MODULE_NOT_FOUND' && !e.message.includes('.git')) throw e } }\"",

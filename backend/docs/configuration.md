@@ -65,3 +65,32 @@ Index or query errors mark the response as degraded.
 When the HTTP Assistant includes citations, `retrievalMode` identifies the search
 path used for those sources. Atlas embedding throughput depends on the project's
 rate limits. Use lexical mode if that capacity is unsuitable for the deployment.
+
+### Review and publish knowledge
+
+The operator CLI stages drafts in `knowledge_drafts`, outside the collections
+queried and embedded by the Assistant. Use a dedicated operator database
+credential for this workflow. `KNOWLEDGE_OPERATOR` labels the submitting or
+reviewing operator in the record. It is an audit label supplied by the operator.
+Enforce operator identity and access with your deployment's credential and
+review process.
+
+A draft file contains `tenantId`, `documentId`, `version` (numeric
+`major.minor.patch`), `title`, `category`, `source` (an HTTPS URL),
+`content`, and optional `tags`. Use `global` only for content intended for
+every deployment user. Keep private records and user conversations out of
+this workflow. Review the source, content and intended scope before publishing.
+
+```bash
+KNOWLEDGE_OPERATOR=author npm run knowledge:manage -- draft ./guide.json
+KNOWLEDGE_OPERATOR=reviewer npm run knowledge:manage -- publish global guide 1.0.0
+KNOWLEDGE_OPERATOR=reviewer npm run knowledge:manage -- publish global guide 1.1.0 1.0.0
+KNOWLEDGE_OPERATOR=reviewer npm run knowledge:manage -- revoke global guide 1.1.0
+```
+
+Drafts are immutable by version through this CLI. Publishing requires a
+different operator label from submission and the expected currently published
+version for replacements. Revoking a version removes its eligibility for future
+retrieval. Historical chat citations still identify the version originally used.
+Atlas indexes changes asynchronously. The query rechecks current approval and
+scope against the database before passing a result to the model.
